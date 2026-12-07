@@ -134,15 +134,89 @@ class HomeAssistantView:
     requires_auth: bool = True
 
 
+class MockEntityRegistryEntry:
+    def __init__(self, entity_id: str, platform: str, domain: str, unique_id: str) -> None:
+        self.entity_id = entity_id
+        self.platform = domain
+        self.domain = platform
+        self.unique_id = unique_id
+
+
+class MockEntityRegistry:
+    def __init__(self) -> None:
+        self.entities: Dict[str, MockEntityRegistryEntry] = {}
+
+    def async_get_entity_id(self, domain: str, platform: str, unique_id: str) -> Optional[str]:
+        for eid, entry in self.entities.items():
+            if (
+                entry.domain == domain
+                and entry.platform == platform
+                and entry.unique_id == unique_id
+            ):
+                return eid
+        return None
+
+    def async_update_entity(
+        self, entity_id: str, *, new_unique_id: Optional[str] = None
+    ) -> Optional[MockEntityRegistryEntry]:
+        entry = self.entities.get(entity_id)
+        if entry and new_unique_id is not None:
+            entry.unique_id = new_unique_id
+        return entry
+
+
+class MockDeviceEntry:
+    def __init__(self, id: str, identifiers: set, name: Optional[str] = None) -> None:
+        self.id = id
+        self.identifiers = identifiers
+        self.name = name
+
+
+class MockDeviceRegistry:
+    def __init__(self) -> None:
+        self.devices: Dict[str, MockDeviceEntry] = {}
+
+    def async_get_device(self, identifiers: set) -> Optional[MockDeviceEntry]:
+        for dev in self.devices.values():
+            if dev.identifiers & identifiers:
+                return dev
+        return None
+
+    def async_update_device(
+        self,
+        device_id: str,
+        *,
+        new_identifiers: Optional[set] = None,
+        name: Optional[str] = None,
+    ) -> Optional[MockDeviceEntry]:
+        dev = self.devices.get(device_id)
+        if dev:
+            if new_identifiers is not None:
+                dev.identifiers = new_identifiers
+            if name is not None:
+                dev.name = name
+        return dev
+
+
 class MockHomeAssistant:
     def __init__(self):
         from unittest.mock import AsyncMock
 
         self.data: Dict[str, Any] = {}
         self.http = MockHttp()
+        self._entity_registry = MockEntityRegistry()
+        self._device_registry = MockDeviceRegistry()
         self.config_entries = MagicMock()
         self.config_entries.async_reload = AsyncMock(return_value=True)
-        self.config_entries.async_update_entry = MagicMock()
+        self.config_entries.async_schedule_reload = MagicMock()
+
+        def _update_entry(entry, *, data=None, options=None):
+            if data is not None:
+                entry.data = data
+            if options is not None:
+                entry.options = options
+
+        self.config_entries.async_update_entry = MagicMock(side_effect=_update_entry)
         self.config_entries.async_forward_entry_setups = AsyncMock(return_value=True)
         self.config_entries.async_unload_platforms = AsyncMock(return_value=True)
 
@@ -514,7 +588,12 @@ def register_mock_modules():
     device_registry = types.ModuleType("homeassistant.helpers.device_registry")
     device_registry.DeviceEntryType = DeviceEntryType
     device_registry.DeviceInfo = DeviceInfo
+    device_registry.async_get = lambda hass: hass._device_registry
     helpers.device_registry = device_registry
+
+    entity_registry = types.ModuleType("homeassistant.helpers.entity_registry")
+    entity_registry.async_get = lambda hass: hass._entity_registry
+    helpers.entity_registry = entity_registry
 
     entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
     entity_platform.AddEntitiesCallback = Callable
@@ -558,6 +637,7 @@ def register_mock_modules():
     sys.modules["homeassistant.helpers.aiohttp_client"] = aiohttp_client
     sys.modules["homeassistant.helpers.selector"] = selector
     sys.modules["homeassistant.helpers.device_registry"] = device_registry
+    sys.modules["homeassistant.helpers.entity_registry"] = entity_registry
     sys.modules["homeassistant.helpers.entity_platform"] = entity_platform
     sys.modules["homeassistant.helpers.storage"] = storage
     sys.modules["homeassistant.helpers.update_coordinator"] = update_coordinator
