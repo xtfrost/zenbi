@@ -1482,15 +1482,16 @@ async def test_zenbi_file_download_view(mock_hass, mock_config_entry, mock_clien
         assert response.headers["Content-Type"] == "image/png"
         assert response.headers["Cache-Control"] == "private, max-age=3600"
         assert response.headers["X-Content-Type-Options"] == "nosniff"
-        assert response.headers["Content-Security-Policy"] == "sandbox"
+        assert "Content-Security-Policy" not in response.headers
         assert b"".join(written_chunks) == b"fake_png_data"
         mock_client.get_weekly_schedule_file_download_url.assert_called_with("file-123")
 
-        # 1b. Unsafe MIME (SVG) -> forced Content-Disposition: attachment
+        # 1b. Unsafe MIME (SVG) -> forced Content-Disposition: attachment + sandbox CSP
         mock_upstream_resp.headers = {"Content-Type": "image/svg+xml"}
         resp_svg = await view.get(_make_request(), mock_config_entry.entry_id, "file-123")
         assert resp_svg.status == 200
         assert resp_svg.headers["Content-Disposition"] == "attachment"
+        assert resp_svg.headers["Content-Security-Policy"] == "sandbox"
 
     # 2. Missing or invalid HMAC token -> 403
     resp_missing_tok = await view.get(_make_request(None), mock_config_entry.entry_id, "file-123")
