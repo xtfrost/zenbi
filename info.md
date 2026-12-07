@@ -26,7 +26,7 @@ Zenbi automatically detects all enrolled students and creates dedicated devices:
 | `sensor.zenbi_{student}_weekly_plan` | Sensor | Student | Active weekly plan (**Ugeplan**) with clean Markdown text attributes and file links. |
 | `sensor.zenbi_{student}_next_weekly_plan` | Sensor | Student | Next week's plan (**Ugeplan næste uge**) with clean Markdown text attributes and file links. |
 | `calendar.zenbi_planning` | Calendar | School | Semester milestones, school vacations, and all-day events (**Årsplan**). |
-| `calendar.zenbi_weekly_messages` | Calendar | School | 7-day all-day events for weekly teacher letters (**Ugebreve**) with attachment previews. |
+| `calendar.zenbi_weekly_messages` | Calendar | School | Monday-to-Friday all-day events for weekly teacher letters (**Ugebreve**) with attachment previews. |
 | `sensor.zenbi_last_synced` | Sensor | School | Diagnostic timestamp (**Sidst synkroniseret**) and health attributes for sync tracking. |
 
 ---
@@ -43,7 +43,7 @@ Ready-to-use Lovelace dashboard cards and automations (such as new homework noti
 - 👨‍👧‍👦 **Multi-Student Support**: Automatically partitions schedules, homework, and weekly plans per child.
 - 📝 **Native Todo Dashboard Card**: Interactive checklist for homework directly on Lovelace dashboards with persistent completion states across reboots.
 - 📰 **Markdown Dashboard Sensors**: Clean weekly plan text ready for instant display in Lovelace Markdown cards.
-- 📎 **Perpetual File Downloads**: On-demand proxy redirects to fresh Azure Blob SAS download links so attachments never expire.
+- 📎 **Perpetual Secured File Downloads**: On-demand chunked streaming proxy with per-entry HMAC-signed URLs and safe inline headers so attachments render seamlessly in Lovelace without exposing files publicly.
 - 🔒 **Anti-Spam Login ID**: Generates a deterministic UUID per account to prevent Zenbi from sending repeated "New browser login" security alert emails.
 - ⚡ **Optimized Cloud Polling**: 14-day rolling window query with concurrent endpoints, non-blocking asynchronous I/O, and zero memory leaks.
 

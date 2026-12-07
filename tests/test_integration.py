@@ -20,9 +20,11 @@ from custom_components.zenbi.api.exceptions import (
 )
 from custom_components.zenbi.api.models import (
     ZenbiCalendarItem,
+    ZenbiGlobalData,
     ZenbiHomework,
     ZenbiPlanningLabel,
     ZenbiPlanningMeta,
+    ZenbiStudent,
     ZenbiWeeklySchedule,
 )
 from custom_components.zenbi.diagnostics import async_get_config_entry_diagnostics
@@ -53,6 +55,7 @@ from homeassistant.util import dt as dt_util
 from custom_components.zenbi.config_flow import ZenbiConfigFlow
 from custom_components.zenbi.const import (
     CONF_CALENDAR_SYNC_INTERVAL_HOURS,
+    CONF_FILE_PROXY_SECRET,
     CONF_PASSWORD,
     CONF_UNIQUE_DEVICE_ID,
     CONF_USERNAME,
@@ -60,6 +63,7 @@ from custom_components.zenbi.const import (
     DOMAIN,
     STORAGE_KEY_TODO,
 )
+from custom_components.zenbi.utils import sign_file_token
 from custom_components.zenbi.coordinator import (
     ZenbiCalendarData,
     ZenbiCalendarDataUpdateCoordinator,
@@ -68,6 +72,8 @@ from custom_components.zenbi.options_flow import ZenbiOptionsFlowHandler
 from tests.conftest import (
     ConfigEntryAuthFailed,
     MockConfigEntry,
+    MockDeviceEntry,
+    MockEntityRegistryEntry,
     MockHomeAssistant,
     MockStore,
 )
@@ -97,11 +103,14 @@ def mock_config_entry():
 @pytest.fixture
 def mock_client():
     client = MagicMock()
+    client.get_global_data = AsyncMock(return_value=ZenbiGlobalData(timeframe_id="tf-1"))
     client.get_calendar_items = AsyncMock(return_value=[])
     client.get_planning_labels = AsyncMock(return_value=[])
     client.get_homework = AsyncMock(return_value=[])
     client.get_weekly_schedules = AsyncMock(return_value=[])
     client.authenticate = AsyncMock()
+    client.close = AsyncMock()
+    client._owns_session = False
     return client
 
 
@@ -246,8 +255,8 @@ async def test_calendar_schedule_entity(mock_hass, mock_config_entry, mock_clien
     assert next_event.location == "Room 402"
     assert "Reading essay" in next_event.description
     assert "Note: Bring text book" in next_event.description
-    assert "Substitutes: Mrs. Jensen" in next_event.description
-    assert "Resources: Room 402" in next_event.description
+    assert "Vikar: Mrs. Jensen" in next_event.description
+    assert "Lokale: Room 402" in next_event.description
     assert "Lektier:" in next_event.description
     assert "Afleveringsfrist:" in next_event.description
     assert "Read essay pages 10-15" in next_event.description
@@ -340,13 +349,14 @@ async def test_calendar_weekly_messages_entity(mock_hass, mock_config_entry, moc
     assert "Vedhæftede filer:\n- oversigt.pdf" in next_event.description
     assert "<a href=" not in next_event.description
 
-    # Extra state attributes with files
+    # Extra state attributes with files (signed URL with ?token=)
+    expected_signed_url = coordinator.build_file_url("file-ov-1")
     attrs = entity.extra_state_attributes
     assert attrs["files"] == [
         {
             "name": "oversigt.pdf",
             "id": "file-ov-1",
-            "url": "/api/zenbi/file/entry_123/file-ov-1",
+            "url": expected_signed_url,
             "is_image": False,
         }
     ]
@@ -581,7 +591,7 @@ async def test_diagnostics(mock_hass, mock_config_entry, mock_client):
     mock_hass.data[DOMAIN] = {mock_config_entry.entry_id: coordinator}
 
     diag = await async_get_config_entry_diagnostics(mock_hass, mock_config_entry)
-    assert diag["entry"]["title"] == "student@school.dk"
+    assert diag["entry"]["title"] == "**REDACTED**"
     assert diag["entry"]["data"][CONF_USERNAME] == "**REDACTED**"
     assert diag["entry"]["data"][CONF_PASSWORD] == "**REDACTED**"
     assert diag["entry"]["data"][CONF_UNIQUE_DEVICE_ID] == "**REDACTED**"
@@ -1407,65 +1417,131 @@ async def test_weekly_plan_sensor_smart_grouping_and_aggregation(
 
 @pytest.mark.asyncio
 async def test_zenbi_file_download_view(mock_hass, mock_config_entry, mock_client):
-    """Test ZenbiFileDownloadView handles proxy downloads and redirects properly."""
+    """Test ZenbiFileDownloadView streams authorized files safely and rejects invalid tokens/IDs."""
     coordinator = ZenbiCalendarDataUpdateCoordinator(mock_hass, mock_client, mock_config_entry)
+    coordinator.data = ZenbiCalendarData(
+        weekly_schedules=[
+            ZenbiWeeklySchedule(
+                id="ws-1",
+                start="",
+                end="",
+                description="",
+                raw_description="",
+                title="Plan",
+                files=[{"id": "file-123", "name": "test.png"}],
+            )
+        ]
+    )
     mock_hass.data[DOMAIN] = {mock_config_entry.entry_id: coordinator}
 
     view = ZenbiFileDownloadView()
     assert view.requires_auth is False
     assert view.url == "/api/zenbi/file/{entry_id}/{file_id}"
 
-    mock_request = MagicMock()
-    mock_request.app = {"hass": mock_hass}
+    valid_token = sign_file_token(
+        coordinator.file_proxy_secret, mock_config_entry.entry_id, "file-123"
+    )
 
-    # 1. Successful stream with Content-Disposition: inline
+    def _make_request(token=valid_token):
+        req = MagicMock()
+        req.app = {"hass": mock_hass}
+        req.query = {"token": token} if token is not None else {}
+        return req
+
+    # 1. Successful chunked stream with Content-Disposition: inline and security headers
     sas_url = "https://zenbistore.blob.core.windows.net/private-files/test.png?sas=token"
     mock_client.get_weekly_schedule_file_download_url = AsyncMock(return_value=sas_url)
 
+    async def _iter_chunked(chunk_size):
+        yield b"fake_"
+        yield b"png_data"
+
     mock_upstream_resp = MagicMock()
     mock_upstream_resp.status = 200
-    mock_upstream_resp.headers = {
-        "Content-Type": "image/png",
-    }
-    mock_upstream_resp.read = AsyncMock(return_value=b"fake_png_data")
+    mock_upstream_resp.headers = {"Content-Type": "image/png"}
+    mock_upstream_resp.content = MagicMock()
+    mock_upstream_resp.content.iter_chunked = _iter_chunked
 
     mock_session = MagicMock()
     mock_session.get.return_value.__aenter__.return_value = mock_upstream_resp
     mock_client.session = mock_session
 
-    response = await view.get(mock_request, mock_config_entry.entry_id, "file-123")
-    assert response.status == 200
-    assert response.headers["Content-Disposition"] == "inline"
-    assert response.headers["Content-Type"] == "image/png"
-    assert response.body == b"fake_png_data"
-    mock_client.get_weekly_schedule_file_download_url.assert_called_with("file-123")
+    written_chunks = []
 
-    # 2. Unknown entry_id -> 404
-    resp_404 = await view.get(mock_request, "nonexistent_entry", "file-123")
+    with (
+        patch("custom_components.zenbi.http.web.StreamResponse.prepare", AsyncMock()),
+        patch(
+            "custom_components.zenbi.http.web.StreamResponse.write",
+            AsyncMock(side_effect=lambda c: written_chunks.append(c)),
+        ),
+        patch("custom_components.zenbi.http.web.StreamResponse.write_eof", AsyncMock()),
+    ):
+        response = await view.get(_make_request(), mock_config_entry.entry_id, "file-123")
+        assert response.status == 200
+        assert response.headers["Content-Disposition"] == "inline"
+        assert response.headers["Content-Type"] == "image/png"
+        assert response.headers["Cache-Control"] == "private, max-age=3600"
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+        assert response.headers["Content-Security-Policy"] == "sandbox"
+        assert b"".join(written_chunks) == b"fake_png_data"
+        mock_client.get_weekly_schedule_file_download_url.assert_called_with("file-123")
+
+        # 1b. Unsafe MIME (SVG) -> forced Content-Disposition: attachment
+        mock_upstream_resp.headers = {"Content-Type": "image/svg+xml"}
+        resp_svg = await view.get(_make_request(), mock_config_entry.entry_id, "file-123")
+        assert resp_svg.status == 200
+        assert resp_svg.headers["Content-Disposition"] == "attachment"
+
+    # 2. Missing or invalid HMAC token -> 403
+    resp_missing_tok = await view.get(_make_request(None), mock_config_entry.entry_id, "file-123")
+    assert resp_missing_tok.status == 403
+    resp_bad_tok = await view.get(
+        _make_request("bad-token"), mock_config_entry.entry_id, "file-123"
+    )
+    assert resp_bad_tok.status == 403
+
+    # 3. Valid token for file not in coordinator allowlist -> 404
+    unknown_tok = sign_file_token(
+        coordinator.file_proxy_secret, mock_config_entry.entry_id, "unknown-file"
+    )
+    resp_not_allowed = await view.get(
+        _make_request(unknown_tok), mock_config_entry.entry_id, "unknown-file"
+    )
+    assert resp_not_allowed.status == 404
+
+    # 4. Unknown entry_id -> 404
+    resp_404 = await view.get(_make_request(), "nonexistent_entry", "file-123")
     assert resp_404.status == 404
 
-    # 3. Client error getting download URL -> 502
+    # 5. Non-HTTPS upstream URL -> 502
+    mock_client.get_weekly_schedule_file_download_url = AsyncMock(
+        return_value="http://insecure.example.com/file.png"
+    )
+    resp_http = await view.get(_make_request(), mock_config_entry.entry_id, "file-123")
+    assert resp_http.status == 502
+
+    # 6. Client error getting download URL -> 502
     mock_client.get_weekly_schedule_file_download_url = AsyncMock(
         side_effect=ZenbiApiError("Upstream timeout")
     )
-    resp_502 = await view.get(mock_request, mock_config_entry.entry_id, "file-123")
+    resp_502 = await view.get(_make_request(), mock_config_entry.entry_id, "file-123")
     assert resp_502.status == 502
 
-    # 4. Upstream storage non-200 -> mirrors status
+    # 7. Upstream storage non-200 -> mirrors status
     mock_client.get_weekly_schedule_file_download_url = AsyncMock(return_value=sas_url)
     mock_upstream_resp.status = 403
-    resp_403 = await view.get(mock_request, mock_config_entry.entry_id, "file-123")
+    resp_403 = await view.get(_make_request(), mock_config_entry.entry_id, "file-123")
     assert resp_403.status == 403
 
-    # 5. Stream network failure -> 502
+    # 8. Stream network failure -> 502
     mock_session.get.side_effect = Exception("Connection reset")
-    resp_stream_err = await view.get(mock_request, mock_config_entry.entry_id, "file-123")
+    resp_stream_err = await view.get(_make_request(), mock_config_entry.entry_id, "file-123")
     assert resp_stream_err.status == 502
 
 
 @pytest.mark.asyncio
 async def test_weekly_plan_sensor_file_download_links(mock_hass, mock_config_entry, mock_client):
-    """Test ZenbiWeeklyPlanSensor embeds proxy URLs in markdown and files attributes."""
+    """Test ZenbiWeeklyPlanSensor embeds signed proxy URLs in markdown and files attributes."""
     coordinator = ZenbiCalendarDataUpdateCoordinator(mock_hass, mock_client, mock_config_entry)
 
     today = dt_util.now().date()
@@ -1493,9 +1569,9 @@ async def test_weekly_plan_sensor_file_download_links(mock_hass, mock_config_ent
     sensor = ZenbiWeeklyPlanSensor(coordinator, mock_config_entry, student_name="Albert Hansen")
     attrs = sensor.extra_state_attributes
 
-    expected_url_img = f"/api/zenbi/file/{mock_config_entry.entry_id}/file-uuid-img"
-    expected_url_hold = f"/api/zenbi/file/{mock_config_entry.entry_id}/file-uuid-hold"
-    expected_url_doc = f"/api/zenbi/file/{mock_config_entry.entry_id}/file-uuid-doc"
+    expected_url_img = coordinator.build_file_url("file-uuid-img")
+    expected_url_hold = coordinator.build_file_url("file-uuid-hold")
+    expected_url_doc = coordinator.build_file_url("file-uuid-doc")
 
     # Inline image rendering in content for both extension in name and in extension field
     assert f'<a href="{expected_url_img}" target="_blank" title="Skema.png">' in attrs["content"]
@@ -1551,7 +1627,7 @@ async def test_weekly_plan_sensor_file_download_links(mock_hass, mock_config_ent
         coordinator, mock_config_entry, student_name="Albert Hansen"
     )
     attrs_img_only = sensor_img_only.extra_state_attributes
-    url_img_2 = f"/api/zenbi/file/{mock_config_entry.entry_id}/file-img-2"
+    url_img_2 = coordinator.build_file_url("file-img-2")
     assert f'<img src="{url_img_2}" alt="Foto-brev.jpg"' in attrs_img_only["content"]
     # Should not have Vedhæftede filer header since there are no non-image documents
     assert "### Vedhæftede filer" not in attrs_img_only["content"]
@@ -1618,7 +1694,7 @@ async def test_multi_student_todo_persistence(mock_hass, mock_config_entry, mock
 
     saved_data = MockStore._storage_data[storage_key]["completed_ids"]
     assert isinstance(saved_data, dict)
-    assert set(saved_data["Albert Hansen"]) == {"hw-1", "hw-3"}
+    assert set(saved_data["albert_hansen"]) == {"hw-1", "hw-3"}
     assert set(saved_data["Ida Hansen"]) == {"hw-2"}
 
 
@@ -2200,3 +2276,278 @@ def test_weekly_plan_sensor_state_class(mock_hass, mock_config_entry, mock_clien
     assert sensor_curr._attr_native_unit_of_measurement == "messages"
     assert sensor_next._attr_state_class == SensorStateClass.MEASUREMENT
     assert sensor_next._attr_native_unit_of_measurement == "messages"
+
+
+@pytest.mark.asyncio
+async def test_legacy_single_student_migration_preserves_entity_ids(mock_hass, mock_config_entry):
+    """Test async_setup_entry migrates legacy unique_ids and todo storage without changing entity_id."""
+    mock_hass._entity_registry.entities = {
+        "calendar.zenbi_schedule": MockEntityRegistryEntry(
+            "calendar.zenbi_schedule", "calendar", DOMAIN, "entry_123_schedule"
+        ),
+        "todo.zenbi_homework": MockEntityRegistryEntry(
+            "todo.zenbi_homework", "todo", DOMAIN, "entry_123_homework"
+        ),
+        "sensor.zenbi_weekly_plan": MockEntityRegistryEntry(
+            "sensor.zenbi_weekly_plan", "sensor", DOMAIN, "entry_123_weekly_plan"
+        ),
+        "sensor.zenbi_next_weekly_plan": MockEntityRegistryEntry(
+            "sensor.zenbi_next_weekly_plan", "sensor", DOMAIN, "entry_123_next_weekly_plan"
+        ),
+    }
+    mock_hass._device_registry.devices = {
+        "dev-legacy": MockDeviceEntry("dev-legacy", {(DOMAIN, "entry_123")}, name="Zenbi")
+    }
+    storage_key = STORAGE_KEY_TODO.format(entry_id=mock_config_entry.entry_id)
+    MockStore._storage_data[storage_key] = {"completed_ids": ["hw-legacy-1"]}
+
+    student = ZenbiStudent(id="child-uuid-1", name="Student 1", group_ids=frozenset({"grp-1"}))
+    with patch("custom_components.zenbi.ZenbiApiClient") as mock_client_cls:
+        client = mock_client_cls.return_value
+        client.get_global_data = AsyncMock(
+            return_value=ZenbiGlobalData(timeframe_id="tf-1", students=[student])
+        )
+        client.get_calendar_items = AsyncMock(return_value=[])
+        client.get_homework = AsyncMock(return_value=[])
+        client.get_weekly_schedules = AsyncMock(return_value=[])
+        client.get_planning_labels = AsyncMock(return_value=[])
+        client._owns_session = False
+
+        assert await async_setup_entry(mock_hass, mock_config_entry) is True
+
+    # Entity IDs are untouched, unique_ids migrated to child-uuid-1
+    assert mock_hass._entity_registry.entities["calendar.zenbi_schedule"].unique_id == (
+        "entry_123_child-uuid-1_schedule"
+    )
+    assert mock_hass._entity_registry.entities["todo.zenbi_homework"].unique_id == (
+        "entry_123_child-uuid-1_homework"
+    )
+    assert mock_hass._entity_registry.entities["sensor.zenbi_weekly_plan"].unique_id == (
+        "entry_123_child-uuid-1_weekly_plan"
+    )
+    assert mock_hass._entity_registry.entities["sensor.zenbi_next_weekly_plan"].unique_id == (
+        "entry_123_child-uuid-1_next_weekly_plan"
+    )
+    # Device identifier migrated
+    assert (DOMAIN, "entry_123_child-uuid-1") in mock_hass._device_registry.devices[
+        "dev-legacy"
+    ].identifiers
+    # Todo storage migrated from flat list to child-uuid-1
+    assert MockStore._storage_data[storage_key]["completed_ids"] == {
+        "child-uuid-1": ["hw-legacy-1"]
+    }
+    # Persistent file proxy secret backfilled in entry.data
+    assert CONF_FILE_PROXY_SECRET in mock_config_entry.data
+
+
+@pytest.mark.asyncio
+async def test_dynamic_second_child_discovery_triggers_reload(
+    mock_hass, mock_config_entry, mock_client
+):
+    """Test discovering a new child on a later refresh schedules a config entry reload."""
+    s1 = ZenbiStudent(id="c1", name="Student 1", group_ids=frozenset({"g1"}))
+    s2 = ZenbiStudent(id="c2", name="Student 2", group_ids=frozenset({"g2"}))
+
+    mock_client.get_global_data = AsyncMock(
+        return_value=ZenbiGlobalData(timeframe_id="tf-1", students=[s1])
+    )
+    coordinator = ZenbiCalendarDataUpdateCoordinator(mock_hass, mock_client, mock_config_entry)
+    await coordinator.async_config_entry_first_refresh()
+    coordinator.set_known_student_ids({"c1"})
+
+    # Second refresh introduces child 2
+    mock_client.get_global_data = AsyncMock(
+        return_value=ZenbiGlobalData(timeframe_id="tf-1", students=[s1, s2])
+    )
+    await coordinator._async_update_data()
+    mock_hass.config_entries.async_schedule_reload.assert_called_once_with(
+        mock_config_entry.entry_id
+    )
+
+
+@pytest.mark.asyncio
+async def test_multi_student_group_filtering_across_calendar_and_weekly_plans(
+    mock_hass, mock_config_entry, mock_client
+):
+    """Test filtering by participantIds/participantModels across two children."""
+    s1 = ZenbiStudent(id="c1", name="Albert", group_ids=frozenset({"g-1a", "g-shared"}))
+    s2 = ZenbiStudent(id="c2", name="Ida", group_ids=frozenset({"g-3b", "g-shared"}))
+
+    today = dt_util.now().date()
+    start_cur = (today - timedelta(days=today.weekday())).isoformat() + "T00:00:00+02:00"
+    end_cur = (today + timedelta(days=6 - today.weekday())).isoformat() + "T23:59:59+02:00"
+
+    item_s1 = ZenbiCalendarItem(
+        id="cal-1",
+        title="Matematik 1A",
+        start=start_cur,
+        end=end_cur,
+        participant_models=[{"participantId": "g-1a", "participantType": 1}],
+    )
+    item_s2 = ZenbiCalendarItem(
+        id="cal-2",
+        title="Dansk 3B",
+        start=start_cur,
+        end=end_cur,
+        participant_models=[{"participantId": "g-3b", "participantType": 1}],
+    )
+    item_unassigned = ZenbiCalendarItem(
+        id="cal-school",
+        title="Fællessamling",
+        start=start_cur,
+        end=end_cur,
+        participant_models=[{"participantId": "g-other", "participantType": 1}],
+    )
+
+    ws_s1 = ZenbiWeeklySchedule(
+        id="ws-1",
+        start=start_cur,
+        end=end_cur,
+        description="Ugeplan 1A",
+        raw_description="",
+        title="Ugeplan 1A",
+        participant_ids=["g-1a"],
+    )
+    ws_s2 = ZenbiWeeklySchedule(
+        id="ws-2",
+        start=start_cur,
+        end=end_cur,
+        description="Ugeplan 3B",
+        raw_description="",
+        title="Ugeplan 3B",
+        participant_ids=["g-3b"],
+    )
+    ws_shared = ZenbiWeeklySchedule(
+        id="ws-shared",
+        start=start_cur,
+        end=end_cur,
+        description="Fritidsklub",
+        raw_description="",
+        title="Fritidsklub",
+        participant_ids=["g-shared"],
+    )
+
+    coordinator = ZenbiCalendarDataUpdateCoordinator(mock_hass, mock_client, mock_config_entry)
+    coordinator.data = ZenbiCalendarData(
+        students=[s1, s2],
+        calendar_items=[item_s1, item_s2, item_unassigned],
+        weekly_schedules=[ws_s1, ws_s2, ws_shared],
+        window_start=datetime.fromisoformat(start_cur),
+        window_end=datetime.fromisoformat(end_cur) + timedelta(days=7),
+    )
+
+    # Calendar platform creates school_schedule for unassigned item
+    mock_hass.data[DOMAIN] = {mock_config_entry.entry_id: coordinator}
+    cal_ents = []
+    await async_setup_calendar_entry(mock_hass, mock_config_entry, cal_ents.extend)
+    school_sched = next(e for e in cal_ents if e.translation_key == "school_schedule")
+    school_events = await school_sched.async_get_events(
+        mock_hass, datetime.fromisoformat(start_cur), datetime.fromisoformat(end_cur)
+    )
+    assert [e.summary for e in school_events] == ["Fællessamling"]
+
+    # Weekly plan sensors scope strictly to each child's groups
+    sensor_s1 = ZenbiWeeklyPlanSensor(coordinator, mock_config_entry, student=s1)
+    sensor_s2 = ZenbiWeeklyPlanSensor(coordinator, mock_config_entry, student=s2)
+    assert sensor_s1.native_value == 2
+    assert "Ugeplan 1A" in sensor_s1.extra_state_attributes["content"]
+    assert "Ugeplan 3B" not in sensor_s1.extra_state_attributes["content"]
+    assert "Fritidsklub" in sensor_s1.extra_state_attributes["content"]
+
+    assert sensor_s2.native_value == 2
+    assert "Ugeplan 3B" in sensor_s2.extra_state_attributes["content"]
+    assert "Ugeplan 1A" not in sensor_s2.extra_state_attributes["content"]
+
+    # Unrecorded attributes declared on schedule calendar & weekly plan sensors
+    assert "agenda_today" in ZenbiScheduleCalendarEntity._unrecorded_attributes
+    assert "content" in ZenbiWeeklyPlanSensor._unrecorded_attributes
+
+
+@pytest.mark.asyncio
+async def test_all_day_exclusive_end_date_and_empty_cache_and_html_escape(
+    mock_hass, mock_config_entry, mock_client
+):
+    """Test all-day exclusive end-date boundary, empty on-demand cache hit, and HTML escaping."""
+    coordinator = ZenbiCalendarDataUpdateCoordinator(mock_hass, mock_client, mock_config_entry)
+    today = date(2026, 10, 15)
+    yesterday = today - timedelta(days=1)
+
+    # Label for yesterday: exclusive end date is `today` -> must NOT be active today
+    label_yesterday = ZenbiPlanningLabel(
+        id="l-past",
+        title="Yesterday Event",
+        start_date=yesterday.isoformat(),
+        end_date=yesterday.isoformat(),
+    )
+    coordinator.data = ZenbiCalendarData(
+        planning_labels=[label_yesterday],
+        window_start=datetime(2026, 10, 12, 0, 0, tzinfo=timezone.utc),
+        window_end=datetime(2026, 10, 26, 0, 0, tzinfo=timezone.utc),
+    )
+
+    plan_ent = ZenbiPlanningCalendarEntity(coordinator, mock_config_entry)
+    with patch(
+        "custom_components.zenbi.calendar.dt_util.now",
+        return_value=datetime(2026, 10, 15, 10, 0, tzinfo=timezone.utc),
+    ):
+        assert plan_ent.event is None
+
+    # Empty on-demand range is cached and does not re-hit API on 2nd query
+    out_start = datetime(2026, 12, 21, 0, 0, tzinfo=timezone.utc)
+    out_end = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+    mock_client.get_calendar_items = AsyncMock(return_value=[])
+    assert await coordinator.async_get_calendar_items(out_start, out_end) == []
+    assert await coordinator.async_get_calendar_items(out_start, out_end) == []
+    assert mock_client.get_calendar_items.call_count == 1
+
+    # HTML escaping of malicious attachment filename in weekly plan sensor + SVG blocked from inline
+    sched = ZenbiWeeklySchedule(
+        id="ws-xss",
+        start="2026-10-12T00:00:00+02:00",
+        end="2026-10-19T00:00:00+02:00",
+        description="Test",
+        raw_description="",
+        title="Test",
+        files=[
+            {"id": "f-xss", "name": 'bad"><script>alert(1)</script>.png', "extension": "png"},
+            {"id": "f-svg", "name": "diagram.svg", "extension": "svg"},
+        ],
+    )
+    coordinator.data.weekly_schedules = [sched]
+    sensor = ZenbiWeeklyPlanSensor(coordinator, mock_config_entry)
+    with patch(
+        "custom_components.zenbi.sensor.dt_util.now",
+        return_value=datetime(2026, 10, 15, 10, 0, tzinfo=timezone.utc),
+    ):
+        content = sensor.extra_state_attributes["content"]
+    assert "<script>" not in content
+    assert "&lt;script&gt;" in content
+    assert 'alt="bad&quot;&gt;&lt;script&gt;' in content
+    # SVG must render under download links, not as an inline <img>
+    assert '<img src="/api/zenbi/file/entry_123/f-svg' not in content
+    assert "### Vedhæftede filer" in content
+
+
+@pytest.mark.asyncio
+async def test_student_entity_device_name_preserves_danish_characters(
+    mock_hass, mock_config_entry, mock_client
+):
+    """Test student entities preserve Danish/special characters in display names while unique_id uses student.id."""
+    student = ZenbiStudent(
+        id="b4179cc4-f43b-437a-9f8b-50b334f38215",
+        name="Søren-Åge Christensen",
+        group_ids=frozenset({"grp-1"}),
+    )
+    coordinator = ZenbiCalendarDataUpdateCoordinator(mock_hass, mock_client, mock_config_entry)
+    coordinator.data = ZenbiCalendarData(students=[student])
+
+    sched_ent = ZenbiScheduleCalendarEntity(coordinator, mock_config_entry, student=student)
+    todo_ent = ZenbiHomeworkTodoListEntity(coordinator, mock_config_entry, student=student)
+    plan_sensor = ZenbiWeeklyPlanSensor(coordinator, mock_config_entry, student=student)
+
+    assert sched_ent.device_info.name == "Zenbi (Søren-Åge Christensen)"
+    assert todo_ent.device_info.name == "Zenbi (Søren-Åge Christensen)"
+    assert plan_sensor.device_info.name == "Zenbi (Søren-Åge Christensen)"
+    assert sched_ent.unique_id == "entry_123_b4179cc4-f43b-437a-9f8b-50b334f38215_schedule"
+    assert todo_ent.unique_id == "entry_123_b4179cc4-f43b-437a-9f8b-50b334f38215_homework"
+    assert plan_sensor.unique_id == "entry_123_b4179cc4-f43b-437a-9f8b-50b334f38215_weekly_plan"

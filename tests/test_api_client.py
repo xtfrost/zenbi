@@ -26,7 +26,9 @@ from custom_components.zenbi.api.models import (
     ZenbiCalendarItem,
     ZenbiGlobalData,
     ZenbiPlanningLabel,
+    ZenbiStudent,
     ZenbiWeeklySchedule,
+    _parse_iso,
     extract_student_names,
     parse_quill_delta,
     strip_markdown,
@@ -776,3 +778,214 @@ def test_planning_label_stable_uuid5_id():
     lbl2 = ZenbiPlanningLabel.from_dict(payload2)
     assert lbl1.id == lbl2.id
     assert lbl1.id.count("-") == 4  # Valid UUID format string
+
+
+def test_parse_iso_normalizes_naive_to_copenhagen():
+    """Test _parse_iso attaches Europe/Copenhagen timezone to naive ISO strings."""
+    dt_naive = _parse_iso("2026-09-21T08:00:00")
+    assert dt_naive is not None
+    assert dt_naive.tzinfo is not None
+    assert str(dt_naive.tzinfo) == "Europe/Copenhagen"
+
+    dt_aware = _parse_iso("2026-09-21T08:00:00+00:00")
+    assert dt_aware is not None
+    assert dt_aware.utcoffset().total_seconds() == 0
+
+
+def test_global_data_extracts_students_and_groups():
+    """Test ZenbiGlobalData extracts ZenbiStudent objects and group memberships."""
+    raw = {
+        "timeframeId": "tf-2026",
+        "meInfo": {
+            "userRelations": [
+                {"parentUserId": "parent-1", "childUserId": "child-1", "custody": True},
+                {"parentUserId": "parent-1", "childUserId": "child-2", "custody": True},
+            ],
+            "groupUsers": [
+                {"groupId": "grp-class-1", "userIds": ["child-1"]},
+                {"groupId": "grp-shared", "userIds": ["child-1", "child-2"]},
+            ],
+        },
+        "groupModelTimeFrames": [
+            {
+                "timeframeId": "tf-2026",
+                "users": [
+                    {"groupId": "grp-class-2", "userIds": ["child-2"]},
+                ],
+            }
+        ],
+        "userModelTimeFrames": [
+            {
+                "timeframeId": "tf-2026",
+                "userModels": [
+                    {"id": "child-1", "fullName": "Albert Hansen"},
+                    {"id": "child-2"},
+                ],
+            }
+        ],
+    }
+
+    gd = ZenbiGlobalData.from_dict(raw)
+    assert gd.timeframe_id == "tf-2026"
+    assert len(gd.students) == 2
+
+    s1, s2 = gd.students
+    assert s1 == ZenbiStudent(
+        id="child-1",
+        name="Albert Hansen",
+        group_ids=frozenset({"grp-class-1", "grp-shared"}),
+    )
+    assert s2 == ZenbiStudent(
+        id="child-2",
+        name="Student 2",
+        group_ids=frozenset({"grp-class-2", "grp-shared"}),
+    )
+    assert s1.matches_participant_ids(["grp-class-1"]) is True
+    assert s1.matches_participant_ids(["grp-class-2"]) is False
+    assert s2.matches_participant_ids(["child-2"]) is True
+
+
+@pytest.mark.asyncio
+async def test_concurrent_401_retries_reauthenticate_once():
+    """Test two concurrent requests hitting 401 on the same stale token only call authenticate once."""
+    future_exp = int(time.time()) + 3600
+    fresh_token = _create_mock_jwt(future_exp, {"fresh": True})
+
+    mock_session = MagicMock(spec=aiohttp.ClientSession)
+    mock_session.closed = False
+
+    def _make_request_cm(method, url, headers=None, **kwargs):
+        auth_header = (headers or {}).get("Authorization", "")
+        resp = AsyncMock()
+        if auth_header == "Bearer stale_token":
+            resp.status = 401
+        else:
+            resp.status = 200
+            resp.json = AsyncMock(return_value={"ok": True, "url": url})
+        cm = MagicMock()
+
+        async def _aenter():
+            await asyncio.sleep(0)
+            return resp
+
+        cm.__aenter__ = AsyncMock(side_effect=_aenter)
+        cm.__aexit__ = AsyncMock(return_value=False)
+        return cm
+
+    mock_session.request.side_effect = _make_request_cm
+
+    resp_auth = AsyncMock()
+    resp_auth.status = 200
+    resp_auth.json = AsyncMock(return_value={"userId": "u1", "token": fresh_token})
+
+    async def slow_post(*args, **kwargs):
+        await asyncio.sleep(0.01)
+        return resp_auth
+
+    mock_session.post.return_value.__aenter__.side_effect = slow_post
+
+    client = ZenbiApiClient("user", "pass", session=mock_session)
+    client._token = "stale_token"
+    client._token_expiry = float(future_exp)
+
+    r1, r2 = await asyncio.gather(
+        client._request("GET", "/ep1"),
+        client._request("GET", "/ep2"),
+    )
+    assert r1["ok"] is True
+    assert r2["ok"] is True
+    assert client.token == fresh_token
+    assert mock_session.post.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_sas_url_cache_eviction():
+    """Test _sas_url_cache enforces SAS_URL_CACHE_MAX_ENTRIES."""
+    from custom_components.zenbi.const import SAS_URL_CACHE_MAX_ENTRIES
+
+    mock_session = MagicMock(spec=aiohttp.ClientSession)
+    mock_session.closed = False
+    client = ZenbiApiClient("user", "pass", session=mock_session)
+    client._token = "valid"
+    client._token_expiry = time.time() + 3600
+
+    # Pre-populate cache to capacity
+    now = time.time()
+    for idx in range(SAS_URL_CACHE_MAX_ENTRIES):
+        client._sas_url_cache[f"old-{idx}"] = (f"https://example.com/{idx}", now + 100 + idx)
+
+    mock_resp = AsyncMock()
+    mock_resp.status = 200
+    mock_resp.json = AsyncMock(return_value={"uri": "https://example.com/new"})
+    mock_session.request.return_value.__aenter__.return_value = mock_resp
+
+    url = await client.get_weekly_schedule_file_download_url("new-file")
+    assert url == "https://example.com/new"
+    assert len(client._sas_url_cache) == SAS_URL_CACHE_MAX_ENTRIES
+    assert "old-0" not in client._sas_url_cache
+    assert "new-file" in client._sas_url_cache
+
+
+def test_global_data_extracts_student_name_from_user_metadata():
+    """Test ZenbiGlobalData resolves full name from userMetadata preferring global coupling."""
+    from custom_components.zenbi.const import (
+        PERSON_FIELD_FULL_NAME,
+        TWO_FACTOR_NULL_GUID,
+    )
+
+    raw = {
+        "timeframeId": "tf-2026",
+        "meInfo": {
+            "userRelations": [
+                {"parentUserId": "parent-1", "childUserId": "child-1"},
+                {"parentUserId": "parent-1", "childUserId": "child-2"},
+            ],
+            "groupUsers": [{"groupId": "grp-1", "userIds": ["child-1", "child-2"]}],
+        },
+        "userModelTimeFrames": [
+            {
+                "timeframeId": "tf-2026",
+                "userModels": [
+                    {
+                        "id": "child-1",
+                        "userMetadata": [
+                            {
+                                "personFieldId": PERSON_FIELD_FULL_NAME,
+                                "value": "Scoped Name",
+                                "couplingId": "tf-2026",
+                            },
+                            {
+                                "personFieldId": PERSON_FIELD_FULL_NAME,
+                                "value": "Albert Christensen",
+                                "couplingId": TWO_FACTOR_NULL_GUID,
+                            },
+                        ],
+                    },
+                    {
+                        "id": "child-2",
+                        "userMetadata": [
+                            {
+                                "personFieldId": PERSON_FIELD_FULL_NAME,
+                                "value": "Ida Christensen",
+                                "couplingId": "non-global",
+                            },
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+
+    gd = ZenbiGlobalData.from_dict(raw)
+    assert len(gd.students) == 2
+    assert gd.students[0].name == "Albert Christensen"
+    assert gd.students[1].name == "Ida Christensen"
+
+
+def test_slugify_name_special_characters():
+    """Test slugify_name produces clean ASCII slugs for Danish and accented characters."""
+    from custom_components.zenbi.const import slugify_name
+
+    assert slugify_name("Albert Hansen") == "albert_hansen"
+    assert slugify_name("Søren-Åge  Ærø") == "soren_age_aero"
+    assert slugify_name("Émile O'Connor") == "emile_o_connor"

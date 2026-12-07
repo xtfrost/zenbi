@@ -25,7 +25,8 @@
     },
     "abort": {
       "already_configured": "Denne Zenbi-konto er allerede konfigureret.",
-      "reauth_successful": "Gen-godkendelse lykkedes."
+      "reauth_successful": "Gen-godkendelse lykkedes.",
+      "reauth_failed": "Gen-godkendelse mislykkedes, da konfigurationen ikke blev fundet."
     }
   },
   "options": {

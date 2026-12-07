@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import secrets
 from typing import Any, Dict, Mapping, Optional
 
 import voluptuous as vol
@@ -16,6 +17,7 @@ from .api.client import ZenbiApiClient, generate_stable_device_id
 from .api.exceptions import ZenbiAuthError, ZenbiConnectionError
 from .const import (
     CONF_CALENDAR_SYNC_INTERVAL_HOURS,
+    CONF_FILE_PROXY_SECRET,
     CONF_PASSWORD,
     CONF_UNIQUE_DEVICE_ID,
     CONF_USERNAME,
@@ -53,8 +55,8 @@ class ZenbiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             username = user_input[CONF_USERNAME].strip()
             password = user_input[CONF_PASSWORD]
-            unique_device_id = user_input.get(
-                CONF_UNIQUE_DEVICE_ID, ""
+            unique_device_id = (
+                user_input.get(CONF_UNIQUE_DEVICE_ID) or ""
             ).strip() or generate_stable_device_id(username)
 
             session = async_get_clientsession(self.hass)
@@ -85,6 +87,7 @@ class ZenbiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_USERNAME: username,
                         CONF_PASSWORD: password,
                         CONF_UNIQUE_DEVICE_ID: unique_device_id,
+                        CONF_FILE_PROXY_SECRET: secrets.token_urlsafe(32),
                     },
                     options={
                         CONF_CALENDAR_SYNC_INTERVAL_HOURS: DEFAULT_CALENDAR_SYNC_INTERVAL_HOURS,
@@ -151,7 +154,7 @@ class ZenbiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     await self.hass.config_entries.async_reload(self._reauth_entry.entry_id)
                     return self.async_abort(reason="reauth_successful")
 
-                return self.async_abort(reason="reauth_successful")
+                return self.async_abort(reason="reauth_failed")
 
         schema = vol.Schema({vol.Required(CONF_PASSWORD): str})
         return self.async_show_form(

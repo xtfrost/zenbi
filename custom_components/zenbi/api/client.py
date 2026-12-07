@@ -24,6 +24,8 @@ from ..const import (
     ENDPOINT_PLANNING_LABELS,
     ENDPOINT_WEEKLY_SCHEDULES,
     ENDPOINT_WEEKLY_SCHEDULE_FILE_DOWNLOAD,
+    HTTP_REQUEST_TIMEOUT_SECONDS,
+    SAS_URL_CACHE_MAX_ENTRIES,
     TWO_FACTOR_NULL_GUID,
 )
 from .exceptions import ZenbiApiError, ZenbiAuthError, ZenbiConnectionError
@@ -154,9 +156,14 @@ class ZenbiApiClient:
             return True
         return time.time() >= (self._token_expiry - buffer_seconds)
 
-    async def authenticate(self) -> ZenbiAuthResponse:
+    async def authenticate(self, failed_token: Optional[str] = None) -> ZenbiAuthResponse:
         """Authenticate with Zenbi API and retrieve JWT token."""
         async with self._auth_lock:
+            # Invalidate only if the active token matches the one that failed with 401
+            if failed_token is not None and self._token == failed_token:
+                self._token = None
+                self._token_expiry = None
+
             # Recheck token under lock to avoid racing refreshes
             if not self.is_token_expired():
                 return ZenbiAuthResponse(
@@ -178,8 +185,11 @@ class ZenbiApiClient:
             }
 
             session = self._get_session()
+            timeout = aiohttp.ClientTimeout(total=HTTP_REQUEST_TIMEOUT_SECONDS)
             try:
-                async with session.post(url, json=payload, headers=headers) as response:
+                async with session.post(
+                    url, json=payload, headers=headers, timeout=timeout
+                ) as response:
                     if response.status in (401, 403):
                         error_text = await response.text()
                         _LOGGER.warning(
@@ -235,9 +245,10 @@ class ZenbiApiClient:
         if self.is_token_expired():
             await self.authenticate()
 
+        used_token = self._token
         url = f"{self.base_url}{endpoint}"
         headers = {
-            "Authorization": f"Bearer {self._token}",
+            "Authorization": f"Bearer {used_token}",
             "Accept": "application/json",
             "User-Agent": self.user_agent,
         }
@@ -245,6 +256,7 @@ class ZenbiApiClient:
             headers["Content-Type"] = "application/json"
 
         session = self._get_session()
+        timeout = aiohttp.ClientTimeout(total=HTTP_REQUEST_TIMEOUT_SECONDS)
         try:
             async with session.request(
                 method=method,
@@ -252,12 +264,11 @@ class ZenbiApiClient:
                 params=params,
                 json=json_data,
                 headers=headers,
+                timeout=timeout,
             ) as response:
                 if response.status == 401 and retry_on_401:
                     _LOGGER.info("Token expired during request (HTTP 401), re-authenticating...")
-                    self._token = None
-                    self._token_expiry = None
-                    await self.authenticate()
+                    await self.authenticate(failed_token=used_token)
                     return await self._request(
                         method=method,
                         endpoint=endpoint,
@@ -425,6 +436,7 @@ class ZenbiApiClient:
             cached_url, expiry = self._sas_url_cache[file_id]
             if now < expiry:
                 return cached_url
+            self._sas_url_cache.pop(file_id, None)
 
         data = await self._request(
             "GET",
@@ -435,6 +447,14 @@ class ZenbiApiClient:
             raise ZenbiApiError(f"No download URI returned for file ID {file_id}")
 
         uri = str(data["uri"])
+        # Prune expired entries and enforce bounded cache size
+        expired_keys = [k for k, (_, exp) in self._sas_url_cache.items() if now >= exp]
+        for k in expired_keys:
+            self._sas_url_cache.pop(k, None)
+        if len(self._sas_url_cache) >= SAS_URL_CACHE_MAX_ENTRIES:
+            oldest_key = min(self._sas_url_cache, key=lambda k: self._sas_url_cache[k][1])
+            self._sas_url_cache.pop(oldest_key, None)
+
         # Cache for 50 minutes (Azure Blob SAS tokens are typically valid for 1-2 hours)
         self._sas_url_cache[file_id] = (uri, now + 3000)
         return uri

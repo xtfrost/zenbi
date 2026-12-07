@@ -20,11 +20,10 @@ This integration brings school schedules, homework tasks, weekly letters ("ugebr
   - Automatically correlates and includes **homework** for each subject.
   - Provides structured attributes (`agenda_today`, `classes_today`) for automations and daily briefings.
 - 📬 **Weekly Messages (`calendar.zenbi_weekly_messages` / `Ugebreve`)**:
-  - Weekly class letters and schedules ("Ugeplaner") represented as 7-day all-day events.
+  - Weekly class letters and schedules ("Ugeplaner") represented as Monday-to-Friday all-day events.
   - Automatically parses text preview and lists attached file names.
 - 🗓️ **Annual Planning (`calendar.zenbi_planning` / `Årsplan`)**:
   - School holidays, milestones, and all-day semester events.
-  - *Note:* Automatically defaults to disabled in the entity registry if your school does not publish annual planning labels.
 - 📝 **Native Homework Todo Platform (`todo.zenbi_homework` / `Lektier`)**:
   - Dedicated Home Assistant Todo checklist for school assignments.
   - Shows subject, homework preview, full markdown description, attachment filenames, and due dates.
@@ -75,9 +74,9 @@ To adjust update intervals:
 
 ## Multi-Student Architecture
 
-When an account is connected, Zenbi automatically discovers all enrolled children and provisions dedicated devices:
-- **Student Device (`Zenbi ({Student Name})`)**: Contains that student's Schedule Calendar, Homework Todo List, and Weekly Plan Markdown Sensor.
-- **School Device (`Zenbi (School)`)**: Contains the school-wide Planning Calendar (holidays/terms), full Weekly Messages Archive Calendar, and any unassigned events.
+When an account is connected, Zenbi automatically discovers all enrolled children via `globaldata` (including their group/class memberships) and provisions dedicated devices:
+- **Student Device (`Zenbi ({Student Name})`)**: Contains that student's Schedule Calendar, Homework Todo List, and scoped Weekly Plan & Next Weekly Plan Markdown Sensors. Existing single-child installations automatically migrate their `unique_id`s in-place so existing `entity_id`s and dashboards continue working seamlessly, and adding a second child later triggers an automatic reload.
+- **School Device (`Zenbi (School)`)**: Contains the school-wide Planning Calendar (holidays/terms), full Weekly Messages Archive Calendar, diagnostic sync sensor, and any unassigned events (`calendar.zenbi_school_schedule`).
 
 ---
 
@@ -90,7 +89,7 @@ When an account is connected, Zenbi automatically discovers all enrolled childre
 | `sensor.zenbi_{student}_weekly_plan` | Ugeplan / Weekly Plan | Student | Active weekly plan (state = message count) with formatted Markdown `content` and `files` attributes. |
 | `sensor.zenbi_{student}_next_weekly_plan` | Ugeplan næste uge / Next Weekly Plan | Student | Next week's plan (state = message count, `0` until published) with formatted Markdown `content` and `files` attributes. |
 | `calendar.zenbi_planning` | Årsplan / Planning | School | All-day school semester milestones, term dates, and holidays. |
-| `calendar.zenbi_weekly_messages` | Ugebreve / Weekly Messages | School | 7-day all-day events containing weekly teacher letters and attachment lists. |
+| `calendar.zenbi_weekly_messages` | Ugebreve / Weekly Messages | School | Monday-to-Friday all-day events containing weekly teacher letters and attachment lists. |
 | `sensor.zenbi_last_synced` | Sidst synkroniseret / Last Synced | School | Diagnostic timestamp sensor tracking last successful sync, status, and error details. |
 
 ---
@@ -145,15 +144,20 @@ python -m pytest tests/ -v
 
 ```text
 custom_components/zenbi/
-├── __init__.py           # Entry setup/teardown and platform forwarding
+├── __init__.py           # Entry setup/teardown, legacy entity migration, and platform forwarding
 ├── manifest.json         # Component metadata (domain, version, dependencies)
-├── const.py              # Constants, endpoints, defaults, and User-Agent
+├── const.py              # Constants, endpoints, defaults, timeouts, and User-Agent
 ├── coordinator.py        # DataUpdateCoordinator with 14-day rolling window & asyncio.gather
+├── entity.py             # Shared ZenbiEntity base class and DeviceInfo builder
+├── utils.py              # Shared attachment formatting, MIME safety, and HMAC signing helpers
+├── http.py               # Authenticated (HMAC-signed) & streamed attachment proxy view
 ├── calendar.py           # CalendarEntity implementations (Schedule, Planning, WeeklyMessages)
 ├── todo.py               # TodoListEntity implementation (Homework / Lektier)
+├── sensor.py             # SensorEntity implementations (WeeklyPlan, NextWeeklyPlan, LastSynced)
 ├── config_flow.py        # UI config flow & reauth modal
 ├── options_flow.py       # UI options flow (sync intervals)
 ├── diagnostics.py        # Sensitive credential redaction and diagnostics export
+├── icons.json            # Default entity icons
 ├── strings.json          # Translatable string keys
 ├── translations/
 │   ├── da.json           # Danish localization
@@ -162,7 +166,7 @@ custom_components/zenbi/
     ├── __init__.py       # API package exports
     ├── client.py         # Async HTTP client with JWT auto-refresh and stable device IDs
     ├── exceptions.py     # ZenbiApiError, ZenbiAuthError, ZenbiConnectionError
-    └── models.py         # Dataclasses & Quill Delta to Markdown parser
+    └── models.py         # Dataclasses, student/group resolver & Quill Delta to Markdown parser
 ```
 
 ---

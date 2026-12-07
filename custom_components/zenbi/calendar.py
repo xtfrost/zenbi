@@ -2,25 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from homeassistant.components.calendar import CalendarEntity, CalendarEvent
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from .api.models import strip_markdown
-from .const import DOMAIN, slugify_name
-from .coordinator import (
-    ZenbiCalendarDataUpdateCoordinator,
-    ZenbiCalendarItem,
-)
-from .sensor import format_attachment_display_name, is_image_file
+from .api.client import get_copenhagen_tz
+from .api.models import ZenbiStudent, strip_markdown
+from .const import DOMAIN
+from .coordinator import ZenbiCalendarDataUpdateCoordinator, ZenbiCalendarItem
+from .entity import ZenbiEntity
+from .utils import build_attachment_metadata, format_attachment_display_name
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,14 +38,16 @@ async def async_setup_entry(
 
     if students:
         for student in students:
-            entities.append(ZenbiScheduleCalendarEntity(coordinator, entry, student_name=student))
+            entities.append(ZenbiScheduleCalendarEntity(coordinator, entry, student=student))
         # If unassigned schedule items exist, expose a general school schedule
         unassigned = coordinator.get_student_calendar_items(None)
         if unassigned:
-            entities.append(ZenbiScheduleCalendarEntity(coordinator, entry, student_name=None))
+            entities.append(
+                ZenbiScheduleCalendarEntity(coordinator, entry, student=None, key="school_schedule")
+            )
     else:
         # Fallback if no students discovered
-        entities.append(ZenbiScheduleCalendarEntity(coordinator, entry, student_name=None))
+        entities.append(ZenbiScheduleCalendarEntity(coordinator, entry, student=None))
 
     # School-wide planning calendar and weekly messages archive
     entities.append(ZenbiPlanningCalendarEntity(coordinator, entry))
@@ -78,13 +77,9 @@ def _format_date_clean(val: Optional[str]) -> Optional[str]:
     return clean.replace("T00:00:00", "").replace("T", " ")
 
 
-class ZenbiBaseCalendarEntity(
-    CoordinatorEntity[ZenbiCalendarDataUpdateCoordinator], CalendarEntity
-):
+class ZenbiBaseCalendarEntity(ZenbiEntity, CalendarEntity):
     """Base calendar entity for Zenbi."""
 
-    _attr_has_entity_name = True
-    # All entities are enabled by default; users can disable unused ones manually.
     _attr_entity_registry_enabled_default = True
 
     def __init__(
@@ -92,81 +87,43 @@ class ZenbiBaseCalendarEntity(
         coordinator: ZenbiCalendarDataUpdateCoordinator,
         entry: ConfigEntry,
         key: str,
-        student_name: Optional[str] = None,
+        student_name: Optional[Union[ZenbiStudent, str]] = None,
+        student: Optional[ZenbiStudent] = None,
     ) -> None:
         """Initialize the base calendar entity."""
-        super().__init__(coordinator)
-        self.entry = entry
+        target_student = student if student is not None else student_name
+        super().__init__(coordinator, entry, student=target_student)
         self._key = key
-        self._student_name = student_name
         self._attr_translation_key = key
 
-        if student_name:
-            slug = slugify_name(student_name)
-            self._attr_unique_id = f"{entry.entry_id}_{slug}_{key}"
+        if self._student is not None:
+            self._attr_unique_id = f"{entry.entry_id}_{self._student.id}_{key}"
         else:
             self._attr_unique_id = f"{entry.entry_id}_{key}"
-
-        self._cached_device_info: DeviceInfo = self._build_device_info()
-
-    def _build_device_info(self) -> DeviceInfo:
-        """Build a DeviceInfo object assigned to either student or school device."""
-        if self._student_name:
-            slug = slugify_name(self._student_name)
-            return DeviceInfo(
-                identifiers={(DOMAIN, f"{self.entry.entry_id}_{slug}")},
-                name=f"Zenbi ({self._student_name})",
-                manufacturer="Zenbi",
-                model="Zenbi Education Portal",
-                entry_type=DeviceEntryType.SERVICE,
-            )
-
-        # School-wide or generic fallback device
-        has_students = bool(self.coordinator.data and self.coordinator.data.students)
-        device_name = "Zenbi (School)" if has_students else "Zenbi"
-        ident = f"{self.entry.entry_id}_school" if has_students else self.entry.entry_id
-        return DeviceInfo(
-            identifiers={(DOMAIN, ident)},
-            name=device_name,
-            manufacturer="Zenbi",
-            model="Zenbi Education Portal",
-            entry_type=DeviceEntryType.SERVICE,
-        )
-
-    def _handle_coordinator_update(self) -> None:
-        """Refresh device info cache on coordinator data update, then write state."""
-        self._cached_device_info = self._build_device_info()
-        super()._handle_coordinator_update()
-
-    async def async_added_to_hass(self) -> None:
-        """Refresh device info cache once HA has confirmed coordinator data."""
-        await super().async_added_to_hass()
-        self._cached_device_info = self._build_device_info()
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return cached device information."""
-        return self._cached_device_info
 
 
 class ZenbiScheduleCalendarEntity(ZenbiBaseCalendarEntity):
     """Calendar entity for Zenbi timed schedule items (school schema)."""
 
+    _unrecorded_attributes = frozenset({"agenda_today", "agenda_tomorrow", "homework"})
+
     def __init__(
         self,
         coordinator: ZenbiCalendarDataUpdateCoordinator,
         entry: ConfigEntry,
-        student_name: Optional[str] = None,
+        student_name: Optional[Union[ZenbiStudent, str]] = None,
+        student: Optional[ZenbiStudent] = None,
+        key: str = "schedule",
     ) -> None:
         """Initialize Zenbi schedule calendar."""
-        super().__init__(coordinator, entry, key="schedule", student_name=student_name)
+        super().__init__(coordinator, entry, key=key, student_name=student_name, student=student)
 
     def _get_items(self) -> List[ZenbiCalendarItem]:
         """Get calendar items scoped to this entity's student or general school."""
         if not self.coordinator.data or not self.coordinator.data.calendar_items:
             return []
-        if self._student_name is not None:
-            return self.coordinator.get_student_calendar_items(self._student_name)
+        if self._student is not None:
+            return self.coordinator.get_student_calendar_items(self._student)
         # If no students are known, return all items
         if not self.coordinator.data.students:
             return self.coordinator.data.calendar_items
@@ -180,6 +137,7 @@ class ZenbiScheduleCalendarEntity(ZenbiBaseCalendarEntity):
             return None
 
         now = dt_util.now()
+        cph_tz = get_copenhagen_tz()
         upcoming_events: List[CalendarEvent] = []
 
         for item in items:
@@ -190,6 +148,8 @@ class ZenbiScheduleCalendarEntity(ZenbiBaseCalendarEntity):
                     if isinstance(event.end, datetime)
                     else dt_util.start_of_local_day(event.end)
                 )
+                if event_end.tzinfo is None:
+                    event_end = event_end.replace(tzinfo=cph_tz)
                 if event_end > now:
                     upcoming_events.append(event)
 
@@ -199,7 +159,9 @@ class ZenbiScheduleCalendarEntity(ZenbiBaseCalendarEntity):
         # Sort by start time
         upcoming_events.sort(
             key=lambda e: (
-                e.start if isinstance(e.start, datetime) else dt_util.start_of_local_day(e.start)
+                (e.start if e.start.tzinfo else e.start.replace(tzinfo=cph_tz))
+                if isinstance(e.start, datetime)
+                else dt_util.start_of_local_day(e.start)
             )
         )
         return upcoming_events[0]
@@ -207,12 +169,17 @@ class ZenbiScheduleCalendarEntity(ZenbiBaseCalendarEntity):
     def _item_to_calendar_event(self, item: Any) -> Optional[CalendarEvent]:
         """Convert a ZenbiCalendarItem into a Home Assistant CalendarEvent."""
         try:
+            cph_tz = get_copenhagen_tz()
             start_dt = dt_util.parse_datetime(item.start)
             end_dt = dt_util.parse_datetime(item.end)
             if not start_dt or not end_dt:
                 return None
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=cph_tz)
+            if end_dt.tzinfo is None:
+                end_dt = end_dt.replace(tzinfo=cph_tz)
 
-            # Build rich description
+            # Build rich description in consistent Danish
             desc_parts: List[str] = []
             if item.description:
                 desc_parts.append(item.description)
@@ -228,7 +195,7 @@ class ZenbiScheduleCalendarEntity(ZenbiBaseCalendarEntity):
                 ]
                 if resource_names:
                     location = ", ".join(resource_names)
-                    desc_parts.append(f"Resources: {location}")
+                    desc_parts.append(f"Lokale: {location}")
 
             if item.substitutes:
                 sub_names = [
@@ -237,7 +204,7 @@ class ZenbiScheduleCalendarEntity(ZenbiBaseCalendarEntity):
                     if isinstance(s, dict) and (s.get("name") or s.get("title"))
                 ]
                 if sub_names:
-                    desc_parts.append(f"Substitutes: {', '.join(sub_names)}")
+                    desc_parts.append(f"Vikar: {', '.join(sub_names)}")
 
             summary = item.title
             if item.homework:
@@ -311,6 +278,7 @@ class ZenbiScheduleCalendarEntity(ZenbiBaseCalendarEntity):
         if not items:
             return attrs
 
+        cph_tz = get_copenhagen_tz()
         today = dt_util.now().date()
         tomorrow = today + timedelta(days=1)
         agenda_today: List[Dict[str, Any]] = []
@@ -323,9 +291,9 @@ class ZenbiScheduleCalendarEntity(ZenbiBaseCalendarEntity):
                 continue
 
             if start_dt.tzinfo is None:
-                start_dt = start_dt.replace(tzinfo=timezone.utc)
+                start_dt = start_dt.replace(tzinfo=cph_tz)
             if end_dt.tzinfo is None:
-                end_dt = end_dt.replace(tzinfo=timezone.utc)
+                end_dt = end_dt.replace(tzinfo=cph_tz)
 
             start_local = dt_util.as_local(start_dt) if hasattr(dt_util, "as_local") else start_dt
             end_local = dt_util.as_local(end_dt) if hasattr(dt_util, "as_local") else end_dt
@@ -412,7 +380,6 @@ class ZenbiScheduleCalendarEntity(ZenbiBaseCalendarEntity):
                                 "id": hw.id,
                                 "description": hw.description,
                                 "date": hw.date,
-                                # Flatten to name strings only — no raw API dicts in recorder
                                 "files": [
                                     f.get("name") or f.get("title", "")
                                     for f in hw.files
@@ -424,7 +391,6 @@ class ZenbiScheduleCalendarEntity(ZenbiBaseCalendarEntity):
                     if item.note:
                         attrs["note"] = item.note
                     if item.substitutes:
-                        # Flatten substitutes to name strings only
                         attrs["substitutes"] = [
                             s.get("name") or s.get("title", "")
                             for s in item.substitutes
@@ -443,9 +409,18 @@ class ZenbiScheduleCalendarEntity(ZenbiBaseCalendarEntity):
         end_date: datetime,
     ) -> List[CalendarEvent]:
         """Return calendar events within a datetime range."""
-        items = await self.coordinator.async_get_calendar_items(
-            start_date, end_date, student_name=self._student_name
+        unassigned_only = self._student is None and bool(
+            self.coordinator.data and self.coordinator.data.students
         )
+        items = await self.coordinator.async_get_calendar_items(
+            start_date,
+            end_date,
+            student_name=self._student,
+            unassigned_only=unassigned_only,
+        )
+        cph_tz = get_copenhagen_tz()
+        start_cmp = start_date if start_date.tzinfo else start_date.replace(tzinfo=cph_tz)
+        end_cmp = end_date if end_date.tzinfo else end_date.replace(tzinfo=cph_tz)
         events: List[CalendarEvent] = []
 
         for item in items:
@@ -461,7 +436,7 @@ class ZenbiScheduleCalendarEntity(ZenbiBaseCalendarEntity):
                     if isinstance(event.end, datetime)
                     else dt_util.start_of_local_day(event.end)
                 )
-                if event_end >= start_date and event_start <= end_date:
+                if event_end >= start_cmp and event_start <= end_cmp:
                     events.append(event)
 
         return events
@@ -476,12 +451,11 @@ class ZenbiPlanningCalendarEntity(ZenbiBaseCalendarEntity):
         entry: ConfigEntry,
     ) -> None:
         """Initialize Zenbi planning calendar."""
-        super().__init__(coordinator, entry, key="planning", student_name=None)
+        super().__init__(coordinator, entry, key="planning", student=None)
 
     def _label_to_calendar_event(self, label: Any) -> Optional[CalendarEvent]:
         """Convert a ZenbiPlanningLabel into an all-day CalendarEvent."""
         try:
-            # Parse start date
             start_date: Optional[date] = None
             if hasattr(label, "start_date") and label.start_date:
                 parsed_dt = dt_util.parse_datetime(label.start_date)
@@ -493,7 +467,6 @@ class ZenbiPlanningCalendarEntity(ZenbiBaseCalendarEntity):
             if not start_date:
                 return None
 
-            # Parse end date
             end_date: Optional[date] = None
             if hasattr(label, "end_date") and label.end_date:
                 parsed_end_dt = dt_util.parse_datetime(label.end_date)
@@ -539,10 +512,8 @@ class ZenbiPlanningCalendarEntity(ZenbiBaseCalendarEntity):
         if not parsed:
             return []
 
-        # Sort by start, then end
         parsed.sort(key=lambda x: (x.start, x.end))
 
-        # Merge consecutive events with identical title and description
         merged: List[CalendarEvent] = []
         for ev in parsed:
             if (
@@ -551,7 +522,6 @@ class ZenbiPlanningCalendarEntity(ZenbiBaseCalendarEntity):
                 and merged[-1].description == ev.description
                 and merged[-1].end == ev.start
             ):
-                # Extend existing multi-day event
                 prev = merged[-1]
                 merged[-1] = CalendarEvent(
                     start=prev.start,
@@ -577,7 +547,8 @@ class ZenbiPlanningCalendarEntity(ZenbiBaseCalendarEntity):
 
         for ev in events:
             end_date = ev.end if isinstance(ev.end, date) else ev.end.date()
-            if end_date >= today:
+            # Exclusive end date: event ending on `today` ended at 00:00 today
+            if end_date > today:
                 upcoming.append(ev)
 
         if not upcoming:
@@ -604,7 +575,7 @@ class ZenbiPlanningCalendarEntity(ZenbiBaseCalendarEntity):
         for ev in events:
             ev_start = ev.start if isinstance(ev.start, date) else ev.start.date()
             ev_end = ev.end if isinstance(ev.end, date) else ev.end.date()
-            if ev_end >= start_d and ev_start <= end_d:
+            if ev_end > start_d and ev_start <= end_d:
                 matching.append(ev)
 
         return matching
@@ -619,7 +590,7 @@ class ZenbiWeeklyMessagesCalendarEntity(ZenbiBaseCalendarEntity):
         entry: ConfigEntry,
     ) -> None:
         """Initialize Zenbi weekly messages calendar."""
-        super().__init__(coordinator, entry, key="weekly_messages", student_name=None)
+        super().__init__(coordinator, entry, key="weekly_messages", student=None)
 
     @property
     def event(self) -> Optional[CalendarEvent]:
@@ -634,7 +605,7 @@ class ZenbiWeeklyMessagesCalendarEntity(ZenbiBaseCalendarEntity):
             event = self._schedule_to_calendar_event(schedule)
             if event:
                 end_date = event.end if isinstance(event.end, date) else event.end.date()
-                if end_date >= today:
+                if end_date > today:
                     upcoming.append(event)
 
         if not upcoming:
@@ -660,14 +631,10 @@ class ZenbiWeeklyMessagesCalendarEntity(ZenbiBaseCalendarEntity):
             if not start_date:
                 return None
 
-            # Calculate end date: weekly messages span Monday to Friday (excluding weekends).
-            # In Home Assistant, all-day event end_date is exclusive.
-            # Setting end_date to Saturday (5 days from Monday) displays the event across Mon, Tue, Wed, Thu, Fri.
+            # Weekly messages span Monday to Friday; exclusive HA end date is Saturday
             if start_date.weekday() <= 4:
-                # End after Friday (exclusive end date is Saturday)
                 end_date = start_date + timedelta(days=(5 - start_date.weekday()))
             else:
-                # If message started on a weekend, default to 1 day
                 end_date = start_date + timedelta(days=1)
 
             desc_parts: List[str] = []
@@ -713,25 +680,11 @@ class ZenbiWeeklyMessagesCalendarEntity(ZenbiBaseCalendarEntity):
         for s in self.coordinator.data.weekly_schedules:
             if str(s.id) == current_event.uid:
                 if s.files:
-                    files: List[Dict[str, Any]] = []
-                    for f in s.files:
-                        if isinstance(f, dict):
-                            f_id = f.get("id") or f.get("fileId")
-                            display_name = format_attachment_display_name(f)
-                            is_img = is_image_file(f)
-                            item: Dict[str, Any] = {
-                                "name": display_name,
-                                "is_image": is_img,
-                            }
-                            ext = f.get("extension")
-                            if isinstance(ext, str) and ext.strip():
-                                item["extension"] = ext.strip().lstrip(".")
-                            if f.get("size") is not None:
-                                item["size"] = f["size"]
-                            if f_id:
-                                item["id"] = f_id
-                                item["url"] = f"/api/zenbi/file/{self.entry.entry_id}/{f_id}"
-                            files.append(item)
+                    files = build_attachment_metadata(
+                        s.files,
+                        entry_id=self.entry.entry_id,
+                        secret=self.coordinator.file_proxy_secret,
+                    )
                     if files:
                         attrs["files"] = files
                 break
@@ -754,7 +707,7 @@ class ZenbiWeeklyMessagesCalendarEntity(ZenbiBaseCalendarEntity):
             if event:
                 ev_start = event.start if isinstance(event.start, date) else event.start.date()
                 ev_end = event.end if isinstance(event.end, date) else event.end.date()
-                if ev_end >= start_d and ev_start <= end_d:
+                if ev_end > start_d and ev_start <= end_d:
                     events.append(event)
 
         return events

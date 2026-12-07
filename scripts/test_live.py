@@ -35,16 +35,19 @@ from custom_components.zenbi.api.exceptions import (
     ZenbiAuthError,
     ZenbiConnectionError,
 )
-from custom_components.zenbi.api.models import extract_student_names
-from custom_components.zenbi.const import slugify_name
+from custom_components.zenbi.api.models import ZenbiStudent, extract_student_names
+from custom_components.zenbi.const import BASE_URL, slugify_name
+from custom_components.zenbi.utils import build_attachment_metadata, format_attachment_display_name
 
 SESSION_FILE = REPO_ROOT / ".zenbi_session.json"
 
 
-def load_cached_session(username: str) -> tuple[str | None, str | None, float | None]:
-    """Load cached token and device ID if valid and matching username."""
+def load_cached_session(
+    username: str,
+) -> tuple[str | None, str | None, float | None, dict[str, str]]:
+    """Load cached token, cookies, and device ID if valid and matching username."""
     if not SESSION_FILE.exists():
-        return None, None, None
+        return None, None, None, {}
     try:
         with open(SESSION_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -52,22 +55,30 @@ def load_cached_session(username: str) -> tuple[str | None, str | None, float | 
             device_id = data.get("device_id")
             token = data.get("token")
             expiry = data.get("token_expiry")
+            cookies = data.get("cookies") if isinstance(data.get("cookies"), dict) else {}
             if token and expiry and time.time() < (float(expiry) - 120):
-                return device_id, token, float(expiry)
-            return device_id, None, None
+                return device_id, token, float(expiry), cookies
+            return device_id, None, None, {}
     except Exception:
         pass
-    return None, None, None
+    return None, None, None, {}
 
 
-def save_cached_session(username: str, device_id: str, token: str, expiry: float | None) -> None:
-    """Save active session to local cache to prevent repeated login emails."""
+def save_cached_session(
+    username: str,
+    device_id: str,
+    token: str,
+    expiry: float | None,
+    cookies: dict[str, str] | None = None,
+) -> None:
+    """Save active session (token + cookies) to local cache to prevent repeated login emails."""
     try:
         data = {
             "username": username,
             "device_id": device_id,
             "token": token,
             "token_expiry": expiry,
+            "cookies": cookies or {},
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         with open(SESSION_FILE, "w", encoding="utf-8") as f:
@@ -221,29 +232,27 @@ def print_weekly_plan_sensor_preview(
     weekly_schedules: list,
     entry_id: str = "entry_id",
 ) -> None:
-    """Print Home Assistant preview for a weekly plan sensor."""
+    """Print Home Assistant preview for current and next weekly plan sensors."""
     print(f"\n  * ENTITY: {entity_id}")
     print("    Name         : Weekly Plan (Ugeplan)")
     print(f"    Unique ID    : {unique_id}")
     if not weekly_schedules:
-        print("    State        : None (No weekly messages published)")
+        print("    State        : 0 (No weekly messages published)")
         return
 
     active_schedules, next_schedules = _get_active_and_next_groups(weekly_schedules)
+    print(f"    State        : {len(active_schedules)} (message count)")
     if not active_schedules:
-        print("    State        : None (No active weekly schedule found)")
+        print("    Attribute 'content': None")
         return
 
     with_desc = [s for s in active_schedules if s.description and s.description.strip()]
     primary = with_desc[0] if with_desc else active_schedules[0]
     title = primary.title or "Weekly Plan"
-    if len(active_schedules) > 1:
-        title = f"{title} (+{len(active_schedules) - 1} mere)"
-
-    print(f'    State        : "{title}"')
+    print(f"    Attribute 'title': \"{title}\"")
 
     plan_text = _format_weekly_plan_text(active_schedules, entry_id=entry_id)
-    print("    Attribute 'current_week_plan':")
+    print("    Attribute 'content':")
     if plan_text:
         lines = plan_text.splitlines()
         for line in lines[:10]:
@@ -253,37 +262,20 @@ def print_weekly_plan_sensor_preview(
     else:
         print("      | (empty)")
 
-    files: list[dict] = []
-    seen_keys = set()
-    for s in active_schedules:
-        if s.files:
-            for f in s.files:
-                if isinstance(f, dict):
-                    f_id = f.get("id") or f.get("fileId")
-                    name = f.get("name") or f.get("title")
-                    key = f_id or name
-                    if key and key not in seen_keys:
-                        seen_keys.add(key)
-                        item = {"name": name}
-                        if f_id:
-                            item["id"] = f_id
-                            item["url"] = f"/api/zenbi/file/{entry_id}/{f_id}"
-                        files.append(item)
+    files = build_attachment_metadata(
+        [f for s in active_schedules if s.files for f in s.files],
+        entry_id=entry_id,
+    )
     if files:
         print(f"    Attribute 'files': {files}")
 
+    print(f"\n  * ENTITY: {entity_id.replace('_weekly_plan', '_next_weekly_plan')}")
+    print("    Name         : Next Weekly Plan (Ugeplan næste uge)")
+    print(f"    State        : {len(next_schedules)} (message count)")
     if next_schedules:
         with_desc_next = [s for s in next_schedules if s.description and s.description.strip()]
         primary_next = with_desc_next[0] if with_desc_next else next_schedules[0]
-        nxt_title = primary_next.title or "Weekly Plan"
-        print(f"    Attribute 'next_week_plan': (Title: {nxt_title})")
-        nxt_plan_text = _format_weekly_plan_text(next_schedules, entry_id=entry_id)
-        if nxt_plan_text:
-            lines = nxt_plan_text.splitlines()
-            for line in lines[:4]:
-                print(f"      | {line}")
-            if len(lines) > 4:
-                print(f"      | ... ({len(lines) - 4} more lines)")
+        print(f"    Attribute 'title': \"{primary_next.title or 'Weekly Plan'}\"")
 
 
 async def test_zenbi(
@@ -300,8 +292,8 @@ async def test_zenbi(
     print(f"Username      : {username}")
     print("-" * 60)
 
-    cached_device_id, cached_token, cached_expiry = (
-        (None, None, None) if no_cache else load_cached_session(username)
+    cached_device_id, cached_token, cached_expiry, cached_cookies = (
+        (None, None, None, {}) if no_cache else load_cached_session(username)
     )
 
     final_device_id = device_id or cached_device_id or generate_stable_device_id(username)
@@ -313,6 +305,10 @@ async def test_zenbi(
         token=cached_token,
         token_expiry=cached_expiry,
     )
+    if cached_cookies:
+        from yarl import URL
+
+        client.session.cookie_jar.update_cookies(cached_cookies, response_url=URL(BASE_URL))
 
     try:
         # 1. Authenticate / Check Session
@@ -331,11 +327,13 @@ async def test_zenbi(
             print(f"  [+] User ID       : {auth.user_id}")
             print(f"  [+] Device ID     : {client.unique_device_id}")
             print(f"  [+] Token preview : {client.token[:25]}...")
+            cookies_dict = {c.key: c.value for c in client.session.cookie_jar}
             save_cached_session(
                 username=username,
                 device_id=client.unique_device_id,
                 token=client.token,
                 expiry=client.token_expiry,
+                cookies=cookies_dict,
             )
             print("  [+] Session cached locally to .zenbi_session.json for future runs.")
 
@@ -442,12 +440,16 @@ async def test_zenbi(
             if label.description:
                 print(f"          Description: {label.description}")
 
-        # 7. Home Assistant Device & Entity Preview (Phase 5 Architecture)
+        # 7. Home Assistant Device & Entity Preview (Phase 20 Architecture)
         print("\n" + "=" * 60)
         print("HOME ASSISTANT DEVICE & ENTITY PREVIEW")
         print("=" * 60)
 
-        students = extract_student_names(items)
+        students: list[ZenbiStudent] = list(global_data.students)
+        if not students:
+            students = [
+                ZenbiStudent(id=slugify_name(n), name=n) for n in extract_student_names(items)
+            ]
         cal_by_id = {item.id: item for item in items}
 
         if not students:
@@ -523,21 +525,39 @@ async def test_zenbi(
                 print(f"      - {ws.start} to {ws.end}: {ws.title}")
 
         else:
-            print(f"\n  [+] Discovered {len(students)} student(s): {', '.join(students)}")
+            print(
+                f"\n  [+] Discovered {len(students)} student(s): {', '.join(s.name for s in students)}"
+            )
+            for s_idx, student in enumerate(students, start=1):
+                print(
+                    f"      [{s_idx}] Name='{student.name}', ID={student.id}, "
+                    f"Groups={len(student.group_ids)}"
+                )
+            if len(students) == 1:
+                print(
+                    "  [i] Existing single-child HA installs keep legacy entity_ids "
+                    "(e.g. calendar.zenbi_schedule, sensor.zenbi_weekly_plan); "
+                    "new installs / added children use the slugified names shown below."
+                )
 
             for s_idx, student in enumerate(students, start=1):
-                slug = slugify_name(student)
+                slug = slugify_name(student.name)
                 print("\n" + "-" * 60)
-                print(f"DEVICE: Zenbi ({student})")
-                print(f"  Identifier : ('zenbi', 'entry_id_{slug}')")
+                print(f"DEVICE: Zenbi ({student.name})")
+                print(f"  Identifier : ('zenbi', 'entry_id_{student.id}')")
                 print("  Role       : Student Device")
                 print("-" * 60)
 
                 # 1. Schedule Calendar
-                student_items = [it for it in items if student in it.student_names]
+                student_items = [
+                    it
+                    for it in items
+                    if student.matches_participant_ids(it.participant_ids)
+                    or student.name in it.student_names
+                ]
                 print(f"\n  * ENTITY: calendar.zenbi_{slug}_schedule")
                 print("    Name         : Schedule (Skema)")
-                print(f"    Unique ID    : entry_id_{slug}_schedule")
+                print(f"    Unique ID    : entry_id_{student.id}_schedule")
                 print(f"    Classes      : {len(student_items)} class(es) in rolling 2-week window")
                 for c_idx, c_item in enumerate(student_items[:5], start=1):
                     hw_count = len(c_item.homework) if c_item.homework else 0
@@ -552,12 +572,15 @@ async def test_zenbi(
                 student_hws = []
                 for hw in homeworks:
                     cal_it = cal_by_id.get(hw.calendar_item_id)
-                    if cal_it and student in cal_it.student_names:
+                    if cal_it and (
+                        student.matches_participant_ids(cal_it.participant_ids)
+                        or student.name in cal_it.student_names
+                    ):
                         student_hws.append((hw, cal_it))
 
                 print(f"\n  * ENTITY: todo.zenbi_{slug}_homework")
                 print("    Name         : Homework (Lektier)")
-                print(f"    Unique ID    : entry_id_{slug}_homework")
+                print(f"    Unique ID    : entry_id_{student.id}_homework")
                 print(f"    Assignments  : {len(student_hws)} task(s)")
                 for h_idx, (hw, cal_it) in enumerate(student_hws, start=1):
                     subj = cal_it.title if cal_it else "Homework"
@@ -570,15 +593,27 @@ async def test_zenbi(
                             print(f"          {dl}")
                     if hw.files:
                         f_names = [
-                            f.get("name") or f.get("title") for f in hw.files if isinstance(f, dict)
+                            format_attachment_display_name(f)
+                            for f in hw.files
+                            if isinstance(f, dict)
                         ]
                         print(f"          Files: {', '.join(filter(None, f_names))}")
 
                 # 3. Weekly Plan Sensor
+                student_ws = (
+                    [
+                        ws
+                        for ws in weekly_schedules
+                        if not ws.participant_ids
+                        or student.matches_participant_ids(ws.participant_ids)
+                    ]
+                    if student.group_ids
+                    else weekly_schedules
+                )
                 print_weekly_plan_sensor_preview(
                     f"sensor.zenbi_{slug}_weekly_plan",
-                    f"entry_id_{slug}_weekly_plan",
-                    weekly_schedules,
+                    f"entry_id_{student.id}_weekly_plan",
+                    student_ws,
                 )
 
             # Shared School Device
@@ -607,7 +642,14 @@ async def test_zenbi(
                 print(f"      - {ws.start} to {ws.end}: {ws.title}")
 
             # 3. Unassigned classes (if any)
-            unassigned_items = [it for it in items if not it.student_names]
+            unassigned_items = [
+                it
+                for it in items
+                if not any(
+                    st.matches_participant_ids(it.participant_ids) or st.name in it.student_names
+                    for st in students
+                )
+            ]
             if unassigned_items:
                 print("\n  * ENTITY: calendar.zenbi_school_schedule")
                 print("    Name         : School Schedule (Fællesskema)")
@@ -655,8 +697,8 @@ def main():
     username = args.username
     password = args.password
 
-    cached_device_id, cached_token, cached_expiry = (
-        (None, None, None) if args.no_cache or not username else load_cached_session(username)
+    cached_device_id, cached_token, cached_expiry, _ = (
+        (None, None, None, {}) if args.no_cache or not username else load_cached_session(username)
     )
 
     if not username:
@@ -667,7 +709,7 @@ def main():
                     u_cached = json.load(f).get("username")
                     if u_cached:
                         username = u_cached
-                        cached_device_id, cached_token, cached_expiry = load_cached_session(
+                        cached_device_id, cached_token, cached_expiry, _ = load_cached_session(
                             username
                         )
             except Exception:
@@ -675,7 +717,7 @@ def main():
         if not username:
             username = input("Zenbi Username: ").strip()
             if not args.no_cache:
-                cached_device_id, cached_token, cached_expiry = load_cached_session(username)
+                cached_device_id, cached_token, cached_expiry, _ = load_cached_session(username)
 
     if not password and not cached_token:
         password = getpass.getpass("Zenbi Password: ")

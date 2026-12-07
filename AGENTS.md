@@ -62,15 +62,20 @@ PLANNING.md               # Architectural roadmap and baseline tracking
 AGENTS.md                 # Operational guidelines and Definition of Done
 
 custom_components/zenbi/
-├── __init__.py           # Setup/unload lifecycle, reload listener, async_remove_entry
-├── manifest.json         # Integration metadata, requirements, HACS config
+├── __init__.py           # Setup/unload lifecycle, legacy migration, reload listener, async_remove_entry
+├── manifest.json         # Integration metadata, dependencies, requirements, HACS config
 ├── const.py              # Constants, endpoints, intervals, User-Agent, storage keys
 ├── coordinator.py        # DataUpdateCoordinator (14-day rolling window, asyncio.gather)
+├── entity.py             # Shared ZenbiEntity base class and DeviceInfo builder
+├── utils.py              # Shared attachment helpers, MIME safety, and HMAC signing
+├── http.py               # HMAC-authenticated streaming file proxy view
 ├── calendar.py           # CalendarEntity implementations
 ├── todo.py               # TodoListEntity implementation (homework)
+├── sensor.py             # SensorEntity implementations (weekly_plan, next_weekly_plan, last_synced)
 ├── config_flow.py        # UI config & reauth flows
 ├── options_flow.py       # Configurable polling options
 ├── diagnostics.py        # Sensitive data redaction for HA diagnostics
+├── icons.json            # Entity icon mapping
 ├── strings.json          # Translation template source
 ├── translations/         # Localization files (da.json, en.json)
 └── api/                  # Internal API client (HACS-only target, no PyPI extraction)

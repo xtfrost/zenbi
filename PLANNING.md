@@ -536,4 +536,83 @@ Addressed 24 issues identified across the codebase:
   - 19-C-5: `diagnostics.py` — Redacted `CONF_USERNAME` as PII.
   - 19-C-6: Added tests covering all new behaviors in `tests/test_api_client.py` and `tests/test_integration.py` (77 passing).
 
+---
+
+### Phase 20: Security Hardening, True Multi-Student Architecture & Backwards-Compatible Migration (Completed)
+
+**Scope trigger:** Modifies multiple source files across `api/`, coordinator, platforms, HTTP view, diagnostics, manifest, tests, and documentation.  
+**Status:** Completed — 85/85 tests passing, Ruff lint & format clean.  
+**Branch:** `feature/security-and-multi-student-hardening`
+
+#### 1. Objective
+Address all security, multi-student correctness, backwards-compatibility, and Home Assistant best-practice findings identified during the Phase 19 code review and live API inspection:
+- Secure and stream the HTTP file proxy without breaking Lovelace Markdown image rendering or Companion App access.
+- Resolve students and group memberships authoritatively from `globaldata` (including vacation resilience, per-student weekly plan filtering, and stable child IDs) while preserving existing entity IDs and dashboards through idempotent Entity/Device Registry and todo-storage migration.
+- Fix concurrency, caching, timezone, boundary, and recorder hygiene issues across the codebase, and align documentation and `scripts/test_live.py`.
+
+#### 2. Work Breakdown & Tickets
+
+- [x] **Ticket 20-A: Secured & Streamed File Proxy**
+  - **Affected files:** `custom_components/zenbi/http.py`, `custom_components/zenbi/const.py`, `custom_components/zenbi/coordinator.py`, `custom_components/zenbi/utils.py` (new), `custom_components/zenbi/sensor.py`, `custom_components/zenbi/calendar.py`, `custom_components/zenbi/todo.py`, `custom_components/zenbi/diagnostics.py`, `custom_components/zenbi/manifest.json`.
+  - **Data flow & security controls:**
+    - Keep `requires_auth = False` on `ZenbiFileDownloadView` (`/api/zenbi/file/{entry_id}/{file_id}`) so `<img>` and `<a href>` tags inside Lovelace Markdown cards and the Home Assistant Companion App continue working without Bearer headers.
+    - Authenticate every proxy URL with a per-entry HMAC-SHA256 `?token=` query parameter computed over the entry ID and file ID using a persistent per-entry secret (`CONF_FILE_PROXY_SECRET`), generated at setup/config flow and backfilled on existing entries so links survive restarts. Validate using constant-time comparison (`403 Forbidden` if missing or invalid).
+    - Enforce a coordinator file allowlist so only `file_id` values present in current coordinator data (`weekly_schedules` and `homeworks`) can be resolved (`404 Not Found` otherwise).
+    - Validate that upstream download URLs use the `https` scheme before fetching.
+    - Add defensive HTTP response headers: `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`, and `Cache-Control: private, max-age=3600`.
+    - Force `Content-Disposition: attachment` for active or unsafe MIME types (such as SVG, HTML, XHTML, and JavaScript), allowing `inline` only for safe raster images (`png`, `jpeg`, `gif`, `webp`, `bmp`) and PDF. Treat `.svg` attachments as downloadable documents rather than inline images in `utils.py`.
+    - Stream upstream responses in chunks using `web.StreamResponse` with an explicit `aiohttp.ClientTimeout` and safety size guard (preventing full-body RAM buffering of 23+ MB school attachments observed in live payloads).
+    - Escape attachment display names with HTML escaping before embedding in Markdown HTML tags (`sensor.py`).
+    - Declare `"dependencies": ["http"]` in `manifest.json` and redact `CONF_FILE_PROXY_SECRET` in `diagnostics.py`.
+
+- [x] **Ticket 20-B: True Multi-Student Architecture & Backwards-Compatible Migration**
+  - **Affected files:** `custom_components/zenbi/api/models.py`, `custom_components/zenbi/api/client.py`, `custom_components/zenbi/coordinator.py`, `custom_components/zenbi/__init__.py`, `custom_components/zenbi/entity.py` (new), `custom_components/zenbi/calendar.py`, `custom_components/zenbi/todo.py`, `custom_components/zenbi/sensor.py`.
+  - **Live API findings verified:**
+    - Real Zenbi `calendaritems[].participantModels` contain `{participantId, participantType}` (`1` = group, `4` = user) rather than student names.
+    - `globaldata` provides the authoritative, vacation-proof student and group graph: `meInfo.userRelations[].childUserId`, `meInfo.groupUsers[]`, `groupModelTimeFrames[].users[]`, and `groupModelTimeFrames[].groupModels[]`. Matching `child_groups | {childUserId}` matched 38/38 calendar items and 4/4 weekly schedules on live Zenbi data.
+    - User display names reside in school-defined `userMetadata[]` (`{personFieldId, value}`).
+  - **Design & Home Assistant data flow:**
+    - Introduce `ZenbiStudent` (`id`, `name`, `group_ids`) in `api/models.py`, resolved from `globaldata` (`meInfo.userRelations` + `groupUsers` + `groupModelTimeFrames` + `userMetadata`), with legacy fallback for synthetic payloads that populate names directly on `participantModels`.
+    - Resolve `ZenbiStudent.name` from explicit name fields or `userMetadata` (`PERSON_FIELD_FULL_NAME = 9689cfbf-868d-451d-af83-61502e188731`) when available, falling back cleanly to `Student {idx}`, and harden `slugify_name` for ASCII-safe Danish/special-character slugs (display names preserved untouched; manifest bumped to `1.1.0`).
+    - Refresh `globaldata` alongside the 4 data endpoints in the coordinator so `ZenbiCalendarData` exposes structured student records.
+    - Filter strictly per student across all student-scoped platforms:
+      - **Schedule (`calendar.py`):** match `participantModels[].participantId` against `student.group_ids | {student.id}` (with legacy `student_names` fallback). Fix `async_get_events` when scoped to the unassigned school schedule (`student is None`) and route unassigned items alongside discovered students to `key="school_schedule"` so its translation and icon are utilized.
+      - **Homework (`todo.py`):** correlate homework via the student's filtered calendar items.
+      - **Weekly Plans (`sensor.py`):** filter `weekly_schedules` by intersecting `participant_ids` with `student.group_ids | {student.id}` (falling back to all schedules only when `participant_ids` is empty or no students exist).
+    - Key student device identifiers and entity `unique_id` values on stable `student.id` rather than mutable name slugs.
+    - **Idempotent migration (`__init__.py` & `todo.py`):**
+      - During `async_setup_entry` (after first refresh, before platform setup), when exactly 1 student is discovered and legacy unnamed entities exist (`{entry_id}_schedule`, `{entry_id}_homework`, `{entry_id}_weekly_plan`, `{entry_id}_next_weekly_plan`), update their `unique_id` in-place via Home Assistant's Entity Registry so existing `entity_id` values, Recorder history, Lovelace dashboards, and automations remain intact without manual edits.
+      - Migrate or clean up legacy device registry entries so no orphaned empty device remains, and migrate legacy `"__default__"` / flat-list completed homework IDs in `.storage/zenbi.{entry_id}` into the single discovered student's key.
+    - **Dynamic 2nd-child discovery:** Track `known_student_ids` on the coordinator; if a later refresh detects a new `student.id`, trigger `hass.config_entries.async_schedule_reload(entry.entry_id)` so Child 2 is provisioned cleanly alongside Child 1 without disturbing Child 1's entities.
+
+- [x] **Ticket 20-C: Code Review Bug Fixes & Home Assistant Hardening**
+  - **Affected files:** `custom_components/zenbi/todo.py`, `custom_components/zenbi/calendar.py`, `custom_components/zenbi/coordinator.py`, `custom_components/zenbi/api/client.py`, `custom_components/zenbi/api/models.py`, `custom_components/zenbi/config_flow.py`, `custom_components/zenbi/diagnostics.py`, `custom_components/zenbi/options_flow.py`, `custom_components/zenbi/entity.py` (new), `custom_components/zenbi/utils.py` (new), `custom_components/zenbi/__init__.py`.
+  - **Fixes & hardening:**
+    - Move todo `Store` and its `asyncio.Lock` onto the coordinator so concurrent updates across multiple students serialize against the same `.storage/zenbi.{entry_id}` file.
+    - Fix all-day exclusive end-date comparisons (`>` instead of `>=`) in `ZenbiPlanningCalendarEntity` and `ZenbiWeeklyMessagesCalendarEntity` so events ending yesterday do not appear active today.
+    - Normalize naive ISO datetimes centrally to `Europe/Copenhagen` in `_parse_iso` to eliminate `TypeError` on naive-vs-aware comparisons and remove UTC/Copenhagen inconsistencies in `calendar.py`.
+    - Fix coordinator on-demand cache empty-range bypass by tracking an explicit cache-hit flag, and bound `_on_demand_cache` and `_sas_url_cache` with TTL eviction and max-entry limits.
+    - Fix 401 retry race in `ZenbiApiClient`: pass the failed token into `authenticate()` and only clear/refresh inside `_auth_lock` if the active token still matches; add explicit `aiohttp.ClientTimeout` to HTTP calls.
+    - Close `coordinator.client` in `async_unload_entry` so fallback owned sessions do not leak.
+    - Guard `unique_device_id` whitespace/None handling and handle missing `_reauth_entry` cleanly in `config_flow.py`.
+    - Redact `entry.title` (username) and `CONF_FILE_PROXY_SECRET` in `diagnostics.py`.
+    - Add `_unrecorded_attributes` on schedule calendar and weekly plan sensors for large attributes (`agenda_today`, `agenda_tomorrow`, `homework`, `content`, `files`) to respect HA Recorder's 16 KB attribute limit.
+    - Deduplicate `_build_device_info` into `entity.py` (`ZenbiEntity`) and shared attachment helpers into `utils.py` (removing the `calendar.py` → `sensor.py` cross-platform import).
+    - Modernize `options_flow.py` to avoid deprecated `OptionsFlow` `config_entry` override patterns while retaining compatibility with HA 2024.6+.
+    - Standardize mixed English/Danish labels inside `calendar.py` event descriptions.
+
+- [x] **Ticket 20-D: Documentation & Live Diagnostic Script Updates**
+  - **Affected files:** `README.md`, `info.md`, `scripts/test_live.py`, `AGENTS.md` (directory overview sync).
+  - **Updates:**
+    - Correct `README.md` and `info.md` (5-day Monday–Friday weekly messages, planning calendar enabled-by-default behavior, updated architecture tree including `sensor.py`, `http.py`, `entity.py`, `utils.py`, `icons.json`).
+    - Update `scripts/test_live.py` to match numeric `weekly_plan` / `next_weekly_plan` sensors (`content` attribute and message count state) and persist/restore login cookies alongside tokens in `.zenbi_session.json` so cached sessions work across CLI invocations.
+
+#### 3. Edge Cases & Test Strategy
+- **Edge cases covered:** 0 students (school holiday/empty account), 1 student legacy migration (`entity_id` preservation + todo storage migration), 1 → 2 student dynamic reload, 2 students with shared vs class-specific weekly plans, unassigned `school_schedule` scoping, 23+ MB chunked file streaming, missing/invalid HMAC tokens (`403`), non-allowlisted `file_id` (`404`), SVG/HTML forced attachment disposition, naive vs aware datetimes, empty on-demand cached date ranges, concurrent 401 token refresh, concurrent multi-student todo saves.
+- **Test & verification strategy:**
+  - Extend `tests/conftest.py` with lightweight `entity_registry` and `device_registry` shims.
+  - Add unit tests in `tests/test_api_client.py` and integration tests in `tests/test_integration.py` covering every ticket above.
+  - Verify `python -m pytest tests/ -v`, `python -m ruff check .`, and `python -m ruff format --check .` pass with zero failures or warnings.
+
+
 
