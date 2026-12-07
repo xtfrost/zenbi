@@ -924,3 +924,76 @@ async def test_sas_url_cache_eviction():
     assert len(client._sas_url_cache) == SAS_URL_CACHE_MAX_ENTRIES
     assert "old-0" not in client._sas_url_cache
     assert "new-file" in client._sas_url_cache
+
+
+def test_global_data_extracts_student_name_and_photo_from_user_metadata():
+    """Test ZenbiGlobalData resolves full name and HTTPS profile photo from userMetadata."""
+    from custom_components.zenbi.const import (
+        PERSON_FIELD_FULL_NAME,
+        PERSON_FIELD_PROFILE_PHOTO,
+        TWO_FACTOR_NULL_GUID,
+    )
+
+    photo_url = (
+        "https://zenbifilestoreproddke.blob.core.windows.net/"
+        "profile-photos/98c57734-8724-477f-b20d-dcfdcb64d385/c0f5b045-0874-4fd0-9664-ee99d18b1234"
+    )
+    raw = {
+        "timeframeId": "tf-2026",
+        "meInfo": {
+            "userRelations": [
+                {"parentUserId": "parent-1", "childUserId": "child-1"},
+                {"parentUserId": "parent-1", "childUserId": "child-2"},
+            ],
+            "groupUsers": [{"groupId": "grp-1", "userIds": ["child-1", "child-2"]}],
+        },
+        "userModelTimeFrames": [
+            {
+                "timeframeId": "tf-2026",
+                "userModels": [
+                    {
+                        "id": "child-1",
+                        "userMetadata": [
+                            {
+                                "personFieldId": PERSON_FIELD_FULL_NAME,
+                                "value": "Scoped Name",
+                                "couplingId": "tf-2026",
+                            },
+                            {
+                                "personFieldId": PERSON_FIELD_FULL_NAME,
+                                "value": "Albert Christensen",
+                                "couplingId": TWO_FACTOR_NULL_GUID,
+                            },
+                            {
+                                "personFieldId": PERSON_FIELD_PROFILE_PHOTO,
+                                "value": photo_url,
+                                "couplingId": TWO_FACTOR_NULL_GUID,
+                            },
+                        ],
+                    },
+                    {
+                        "id": "child-2",
+                        "userMetadata": [
+                            {
+                                "personFieldId": PERSON_FIELD_FULL_NAME,
+                                "value": "Ida Christensen",
+                                "couplingId": "non-global",
+                            },
+                            {
+                                "personFieldId": PERSON_FIELD_PROFILE_PHOTO,
+                                "value": "http://insecure.example.com/photo.jpg",
+                                "couplingId": TWO_FACTOR_NULL_GUID,
+                            },
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+
+    gd = ZenbiGlobalData.from_dict(raw)
+    assert len(gd.students) == 2
+    assert gd.students[0].name == "Albert Christensen"
+    assert gd.students[0].profile_photo_url == photo_url
+    assert gd.students[1].name == "Ida Christensen"
+    assert gd.students[1].profile_photo_url is None

@@ -2526,3 +2526,36 @@ async def test_all_day_exclusive_end_date_and_empty_cache_and_html_escape(
     # SVG must render under download links, not as an inline <img>
     assert '<img src="/api/zenbi/file/entry_123/f-svg' not in content
     assert "### Vedhæftede filer" in content
+
+
+@pytest.mark.asyncio
+async def test_student_entity_device_name_and_entity_picture(
+    mock_hass, mock_config_entry, mock_client
+):
+    """Test student entities expose resolved child name and profile photo as entity_picture."""
+    photo_url = (
+        "https://zenbifilestoreproddke.blob.core.windows.net/"
+        "profile-photos/98c57734-8724-477f-b20d-dcfdcb64d385/c0f5b045-0874-4fd0-9664-ee99d18b1234"
+    )
+    student = ZenbiStudent(
+        id="b4179cc4-f43b-437a-9f8b-50b334f38215",
+        name="Albert Christensen",
+        group_ids=frozenset({"grp-1"}),
+        profile_photo_url=photo_url,
+    )
+    coordinator = ZenbiCalendarDataUpdateCoordinator(mock_hass, mock_client, mock_config_entry)
+    coordinator.data = ZenbiCalendarData(students=[student])
+
+    sched_ent = ZenbiScheduleCalendarEntity(coordinator, mock_config_entry, student=student)
+    todo_ent = ZenbiHomeworkTodoListEntity(coordinator, mock_config_entry, student=student)
+    plan_sensor = ZenbiWeeklyPlanSensor(coordinator, mock_config_entry, student=student)
+    school_plan_cal = ZenbiPlanningCalendarEntity(coordinator, mock_config_entry)
+
+    assert sched_ent.device_info.name == "Zenbi (Albert Christensen)"
+    assert todo_ent.device_info.name == "Zenbi (Albert Christensen)"
+    assert plan_sensor.device_info.name == "Zenbi (Albert Christensen)"
+
+    assert sched_ent.entity_picture == photo_url
+    assert todo_ent.entity_picture == photo_url
+    assert plan_sensor.entity_picture == photo_url
+    assert school_plan_cal.entity_picture is None

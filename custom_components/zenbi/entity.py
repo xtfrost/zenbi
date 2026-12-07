@@ -43,8 +43,8 @@ class ZenbiEntity(CoordinatorEntity[ZenbiCalendarDataUpdateCoordinator]):
 
         self._cached_device_info: DeviceInfo = self._build_device_info()
 
-    def _build_device_info(self) -> DeviceInfo:
-        """Build a DeviceInfo object assigned to either a student or school device."""
+    def _resolve_target_student(self) -> Optional[ZenbiStudent]:
+        """Resolve the target student for this entity, including single-student fallback."""
         target_student = self._student
         if (
             target_student is None
@@ -54,6 +54,11 @@ class ZenbiEntity(CoordinatorEntity[ZenbiCalendarDataUpdateCoordinator]):
             and len(self.coordinator.data.students) == 1
         ):
             target_student = self.coordinator.data.students[0]
+        return target_student
+
+    def _build_device_info(self) -> DeviceInfo:
+        """Build a DeviceInfo object assigned to either a student or school device."""
+        target_student = self._resolve_target_student()
 
         if target_student is not None:
             return DeviceInfo(
@@ -74,6 +79,14 @@ class ZenbiEntity(CoordinatorEntity[ZenbiCalendarDataUpdateCoordinator]):
             model="Zenbi Education Portal",
             entry_type=DeviceEntryType.SERVICE,
         )
+
+    @property
+    def entity_picture(self) -> Optional[str]:
+        """Return the student's profile photo URL if available."""
+        target_student = self._resolve_target_student()
+        if target_student is not None and target_student.profile_photo_url:
+            return target_student.profile_photo_url
+        return None
 
     def _handle_coordinator_update(self) -> None:
         """Refresh device info cache on coordinator data update, then write state."""

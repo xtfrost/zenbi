@@ -9,6 +9,12 @@ from typing import Any, Dict, Iterable, List, Optional
 import uuid
 from zoneinfo import ZoneInfo
 
+from ..const import (
+    PERSON_FIELD_FULL_NAME,
+    PERSON_FIELD_PROFILE_PHOTO,
+    TWO_FACTOR_NULL_GUID,
+)
+
 _COPENHAGEN_TZ = ZoneInfo("Europe/Copenhagen")
 
 
@@ -347,6 +353,7 @@ class ZenbiStudent:
     id: str
     name: str
     group_ids: frozenset[str] = field(default_factory=frozenset)
+    profile_photo_url: Optional[str] = None
 
     def matches_participant_ids(self, participant_ids: Iterable[str]) -> bool:
         """Return True if any participant ID matches the student or their groups."""
@@ -483,6 +490,27 @@ class ZenbiGlobalData:
                 if isinstance(um, dict) and um.get("id"):
                     user_by_id[str(um["id"])] = um
 
+        def _extract_metadata_value(user_obj: Dict[str, Any], field_id: str) -> Optional[str]:
+            meta_list = user_obj.get("userMetadata")
+            if not isinstance(meta_list, list):
+                return None
+            target_fid = field_id.lower()
+            fallback_val: Optional[str] = None
+            for entry in meta_list:
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("personFieldId") or "").lower() != target_fid:
+                    continue
+                val = entry.get("value")
+                if not isinstance(val, str) or not val.strip():
+                    continue
+                clean_val = val.strip()
+                if entry.get("couplingId") == TWO_FACTOR_NULL_GUID:
+                    return clean_val
+                if fallback_val is None:
+                    fallback_val = clean_val
+            return fallback_val
+
         students: List[ZenbiStudent] = []
         for idx, child_id in enumerate(child_ids, start=1):
             direct_groups = frozenset(
@@ -505,13 +533,21 @@ class ZenbiGlobalData:
                 if combined:
                     resolved_name = combined
             if not resolved_name:
+                resolved_name = _extract_metadata_value(user_obj, PERSON_FIELD_FULL_NAME) or ""
+            if not resolved_name:
                 resolved_name = f"Student {idx}"
+
+            raw_photo = _extract_metadata_value(user_obj, PERSON_FIELD_PROFILE_PHOTO)
+            profile_photo_url = (
+                raw_photo if raw_photo and raw_photo.lower().startswith("https://") else None
+            )
 
             students.append(
                 ZenbiStudent(
                     id=child_id,
                     name=resolved_name,
                     group_ids=direct_groups,
+                    profile_photo_url=profile_photo_url,
                 )
             )
 

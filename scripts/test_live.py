@@ -528,12 +528,25 @@ async def test_zenbi(
             print(
                 f"\n  [+] Discovered {len(students)} student(s): {', '.join(s.name for s in students)}"
             )
+            for s_idx, student in enumerate(students, start=1):
+                photo_info = student.profile_photo_url or "None"
+                print(
+                    f"      [{s_idx}] Name='{student.name}', ID={student.id}, "
+                    f"Groups={len(student.group_ids)}, Photo={photo_info}"
+                )
+            if len(students) == 1:
+                print(
+                    "  [i] Existing single-child HA installs keep legacy entity_ids "
+                    "(e.g. calendar.zenbi_schedule, sensor.zenbi_weekly_plan); "
+                    "new installs / added children use the slugified names shown below."
+                )
 
             for s_idx, student in enumerate(students, start=1):
                 slug = slugify_name(student.name)
                 print("\n" + "-" * 60)
                 print(f"DEVICE: Zenbi ({student.name})")
                 print(f"  Identifier : ('zenbi', 'entry_id_{student.id}')")
+                print(f"  Photo URL  : {student.profile_photo_url or 'None'}")
                 print("  Role       : Student Device")
                 print("-" * 60)
 
