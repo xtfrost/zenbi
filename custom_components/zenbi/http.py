@@ -92,16 +92,16 @@ class ZenbiFileDownloadView(HomeAssistantView):
                         pass
 
                 content_type = upstream_resp.headers.get("Content-Type", "application/octet-stream")
-                disposition = (
-                    "inline" if is_safe_inline_content_type(content_type) else "attachment"
-                )
+                is_safe_inline = is_safe_inline_content_type(content_type)
+                disposition = "inline" if is_safe_inline else "attachment"
                 headers = {
                     "Content-Type": content_type,
                     "Content-Disposition": disposition,
                     "Cache-Control": "private, max-age=3600",
                     "X-Content-Type-Options": "nosniff",
-                    "Content-Security-Policy": "sandbox",
                 }
+                if not is_safe_inline:
+                    headers["Content-Security-Policy"] = "sandbox"
 
                 stream_resp = web.StreamResponse(status=200, headers=headers)
                 await stream_resp.prepare(request)
