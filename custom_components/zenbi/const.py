@@ -1,5 +1,8 @@
 """Constants for the Zenbi integration."""
 
+import re
+import unicodedata
+
 DOMAIN = "zenbi"
 
 # Configuration keys
@@ -24,7 +27,6 @@ SAS_URL_CACHE_MAX_ENTRIES = 128
 BASE_URL = "https://app.zenbi.dk"
 TWO_FACTOR_NULL_GUID = "00000000-0000-0000-0000-000000000000"
 PERSON_FIELD_FULL_NAME = "9689cfbf-868d-451d-af83-61502e188731"
-PERSON_FIELD_PROFILE_PHOTO = "c4c7bc12-045d-462e-8acb-af5533f670fb"
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -53,5 +55,8 @@ STORAGE_KEY_TODO = f"{DOMAIN}.{{entry_id}}"
 
 
 def slugify_name(name: str) -> str:
-    """Create a clean, lowercased slug from a name for unique IDs and identifiers."""
-    return "".join(c if c.isalnum() else "_" for c in name.lower()).strip("_")
+    """Create a clean, ASCII-safe lowercased slug from a name for entity/unique IDs."""
+    text = name.lower().replace("æ", "ae").replace("ø", "o").replace("å", "a")
+    normalized = unicodedata.normalize("NFKD", text)
+    ascii_text = normalized.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", "_", ascii_text).strip("_")

@@ -529,10 +529,9 @@ async def test_zenbi(
                 f"\n  [+] Discovered {len(students)} student(s): {', '.join(s.name for s in students)}"
             )
             for s_idx, student in enumerate(students, start=1):
-                photo_info = student.profile_photo_url or "None"
                 print(
                     f"      [{s_idx}] Name='{student.name}', ID={student.id}, "
-                    f"Groups={len(student.group_ids)}, Photo={photo_info}"
+                    f"Groups={len(student.group_ids)}"
                 )
             if len(students) == 1:
                 print(
@@ -546,7 +545,6 @@ async def test_zenbi(
                 print("\n" + "-" * 60)
                 print(f"DEVICE: Zenbi ({student.name})")
                 print(f"  Identifier : ('zenbi', 'entry_id_{student.id}')")
-                print(f"  Photo URL  : {student.profile_photo_url or 'None'}")
                 print("  Role       : Student Device")
                 print("-" * 60)
 

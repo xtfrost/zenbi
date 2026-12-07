@@ -80,14 +80,6 @@ class ZenbiEntity(CoordinatorEntity[ZenbiCalendarDataUpdateCoordinator]):
             entry_type=DeviceEntryType.SERVICE,
         )
 
-    @property
-    def entity_picture(self) -> Optional[str]:
-        """Return the student's profile photo URL if available."""
-        target_student = self._resolve_target_student()
-        if target_student is not None and target_student.profile_photo_url:
-            return target_student.profile_photo_url
-        return None
-
     def _handle_coordinator_update(self) -> None:
         """Refresh device info cache on coordinator data update, then write state."""
         self._cached_device_info = self._build_device_info()

@@ -11,7 +11,6 @@ from zoneinfo import ZoneInfo
 
 from ..const import (
     PERSON_FIELD_FULL_NAME,
-    PERSON_FIELD_PROFILE_PHOTO,
     TWO_FACTOR_NULL_GUID,
 )
 
@@ -353,7 +352,6 @@ class ZenbiStudent:
     id: str
     name: str
     group_ids: frozenset[str] = field(default_factory=frozenset)
-    profile_photo_url: Optional[str] = None
 
     def matches_participant_ids(self, participant_ids: Iterable[str]) -> bool:
         """Return True if any participant ID matches the student or their groups."""
@@ -537,17 +535,11 @@ class ZenbiGlobalData:
             if not resolved_name:
                 resolved_name = f"Student {idx}"
 
-            raw_photo = _extract_metadata_value(user_obj, PERSON_FIELD_PROFILE_PHOTO)
-            profile_photo_url = (
-                raw_photo if raw_photo and raw_photo.lower().startswith("https://") else None
-            )
-
             students.append(
                 ZenbiStudent(
                     id=child_id,
                     name=resolved_name,
                     group_ids=direct_groups,
-                    profile_photo_url=profile_photo_url,
                 )
             )
 

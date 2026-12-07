@@ -2529,19 +2529,14 @@ async def test_all_day_exclusive_end_date_and_empty_cache_and_html_escape(
 
 
 @pytest.mark.asyncio
-async def test_student_entity_device_name_and_entity_picture(
+async def test_student_entity_device_name_preserves_danish_characters(
     mock_hass, mock_config_entry, mock_client
 ):
-    """Test student entities expose resolved child name and profile photo as entity_picture."""
-    photo_url = (
-        "https://zenbifilestoreproddke.blob.core.windows.net/"
-        "profile-photos/98c57734-8724-477f-b20d-dcfdcb64d385/c0f5b045-0874-4fd0-9664-ee99d18b1234"
-    )
+    """Test student entities preserve Danish/special characters in display names while unique_id uses student.id."""
     student = ZenbiStudent(
         id="b4179cc4-f43b-437a-9f8b-50b334f38215",
-        name="Albert Christensen",
+        name="Søren-Åge Christensen",
         group_ids=frozenset({"grp-1"}),
-        profile_photo_url=photo_url,
     )
     coordinator = ZenbiCalendarDataUpdateCoordinator(mock_hass, mock_client, mock_config_entry)
     coordinator.data = ZenbiCalendarData(students=[student])
@@ -2549,13 +2544,10 @@ async def test_student_entity_device_name_and_entity_picture(
     sched_ent = ZenbiScheduleCalendarEntity(coordinator, mock_config_entry, student=student)
     todo_ent = ZenbiHomeworkTodoListEntity(coordinator, mock_config_entry, student=student)
     plan_sensor = ZenbiWeeklyPlanSensor(coordinator, mock_config_entry, student=student)
-    school_plan_cal = ZenbiPlanningCalendarEntity(coordinator, mock_config_entry)
 
-    assert sched_ent.device_info.name == "Zenbi (Albert Christensen)"
-    assert todo_ent.device_info.name == "Zenbi (Albert Christensen)"
-    assert plan_sensor.device_info.name == "Zenbi (Albert Christensen)"
-
-    assert sched_ent.entity_picture == photo_url
-    assert todo_ent.entity_picture == photo_url
-    assert plan_sensor.entity_picture == photo_url
-    assert school_plan_cal.entity_picture is None
+    assert sched_ent.device_info.name == "Zenbi (Søren-Åge Christensen)"
+    assert todo_ent.device_info.name == "Zenbi (Søren-Åge Christensen)"
+    assert plan_sensor.device_info.name == "Zenbi (Søren-Åge Christensen)"
+    assert sched_ent.unique_id == "entry_123_b4179cc4-f43b-437a-9f8b-50b334f38215_schedule"
+    assert todo_ent.unique_id == "entry_123_b4179cc4-f43b-437a-9f8b-50b334f38215_homework"
+    assert plan_sensor.unique_id == "entry_123_b4179cc4-f43b-437a-9f8b-50b334f38215_weekly_plan"
