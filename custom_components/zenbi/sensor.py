@@ -262,8 +262,10 @@ class ZenbiWeeklyPlanBaseSensor(ZenbiEntity, SensorEntity):
                 safe_url = html.escape(url, quote=True)
 
                 if is_img and url:
+                    view_url = f"{url}&view=1" if "?" in url else f"{url}?view=1"
+                    safe_view_url = html.escape(view_url, quote=True)
                     img_html = (
-                        f'<a href="{safe_url}" target="_blank" title="{safe_name}">'
+                        f'<a href="{safe_view_url}" target="_blank" title="{safe_name}">'
                         f'<img src="{safe_url}" alt="{safe_name}" '
                         f'style="max-width: 100%; border-radius: 8px; margin-top: 8px;" />'
                         f"</a>"

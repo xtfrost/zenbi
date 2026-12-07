@@ -156,33 +156,40 @@ class ZenbiCalendarDataUpdateCoordinator(DataUpdateCoordinator[ZenbiCalendarData
         """Verify an HMAC access token for a file download request."""
         return verify_file_token(self._file_proxy_secret, self.entry.entry_id, file_id, token)
 
-    def is_known_file_id(self, file_id: str) -> bool:
-        """Check whether file_id belongs to an attachment in current coordinator data."""
+    def get_known_file_metadata(self, file_id: str) -> Optional[Dict[str, Any]]:
+        """Return attachment metadata dict if file_id belongs to current coordinator data."""
         if not file_id or not self.data:
-            return False
+            return None
         fid_str = str(file_id)
 
-        def _has_file(files: Any) -> bool:
+        def _find_file(files: Any) -> Optional[Dict[str, Any]]:
             if not files:
-                return False
+                return None
             for f in files:
                 if isinstance(f, dict):
                     candidate = f.get("id") or f.get("fileId")
                     if candidate is not None and str(candidate) == fid_str:
-                        return True
-            return False
+                        return f
+            return None
 
         for ws in self.data.weekly_schedules:
-            if _has_file(getattr(ws, "files", None)):
-                return True
+            match = _find_file(getattr(ws, "files", None))
+            if match is not None:
+                return match
         for hw in self.data.homeworks:
-            if _has_file(getattr(hw, "files", None)):
-                return True
+            match = _find_file(getattr(hw, "files", None))
+            if match is not None:
+                return match
         for item in self.data.calendar_items:
             for hw in getattr(item, "homework", None) or []:
-                if _has_file(getattr(hw, "files", None)):
-                    return True
-        return False
+                match = _find_file(getattr(hw, "files", None))
+                if match is not None:
+                    return match
+        return None
+
+    def is_known_file_id(self, file_id: str) -> bool:
+        """Check whether file_id belongs to an attachment in current coordinator data."""
+        return self.get_known_file_metadata(file_id) is not None
 
     def set_known_student_ids(self, student_ids: Set[str]) -> None:
         """Record the set of student IDs provisioned during setup."""

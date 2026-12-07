@@ -1478,7 +1478,7 @@ async def test_zenbi_file_download_view(mock_hass, mock_config_entry, mock_clien
     ):
         response = await view.get(_make_request(), mock_config_entry.entry_id, "file-123")
         assert response.status == 200
-        assert response.headers["Content-Disposition"] == "inline"
+        assert response.headers["Content-Disposition"] == 'inline; filename="test.png"'
         assert response.headers["Content-Type"] == "image/png"
         assert response.headers["Cache-Control"] == "private, max-age=3600"
         assert response.headers["X-Content-Type-Options"] == "nosniff"
@@ -1490,7 +1490,7 @@ async def test_zenbi_file_download_view(mock_hass, mock_config_entry, mock_clien
         mock_upstream_resp.headers = {"Content-Type": "image/svg+xml"}
         resp_svg = await view.get(_make_request(), mock_config_entry.entry_id, "file-123")
         assert resp_svg.status == 200
-        assert resp_svg.headers["Content-Disposition"] == "attachment"
+        assert resp_svg.headers["Content-Disposition"] == 'attachment; filename="test.png"'
         assert resp_svg.headers["Content-Security-Policy"] == "sandbox"
 
     # 2. Missing or invalid HMAC token -> 403
@@ -1528,11 +1528,14 @@ async def test_zenbi_file_download_view(mock_hass, mock_config_entry, mock_clien
     resp_502 = await view.get(_make_request(), mock_config_entry.entry_id, "file-123")
     assert resp_502.status == 502
 
-    # 7. Upstream storage non-200 -> mirrors status
+    # 7. Upstream storage persistent 403 -> retries once with force_refresh, then returns 403
     mock_client.get_weekly_schedule_file_download_url = AsyncMock(return_value=sas_url)
+    mock_client.invalidate_file_download_url = MagicMock()
     mock_upstream_resp.status = 403
     resp_403 = await view.get(_make_request(), mock_config_entry.entry_id, "file-123")
     assert resp_403.status == 403
+    mock_client.invalidate_file_download_url.assert_called_once_with("file-123")
+    assert mock_client.get_weekly_schedule_file_download_url.call_count == 2
 
     # 8. Stream network failure -> 502
     mock_session.get.side_effect = Exception("Connection reset")
@@ -1574,18 +1577,25 @@ async def test_weekly_plan_sensor_file_download_links(mock_hass, mock_config_ent
     expected_url_hold = coordinator.build_file_url("file-uuid-hold")
     expected_url_doc = coordinator.build_file_url("file-uuid-doc")
 
-    # Inline image rendering in content for both extension in name and in extension field
-    assert f'<a href="{expected_url_img}" target="_blank" title="Skema.png">' in attrs["content"]
+    # Inline image rendering in content: <a> points to &view=1 viewer, <img> uses raw image URL
+    assert (
+        f'<a href="{expected_url_img}&amp;view=1" target="_blank" title="Skema.png">'
+        in attrs["content"]
+    )
     assert f'<img src="{expected_url_img}" alt="Skema.png"' in attrs["content"]
 
-    assert f'<a href="{expected_url_hold}" target="_blank" title="Hold (1)">' in attrs["content"]
+    assert (
+        f'<a href="{expected_url_hold}&amp;view=1" target="_blank" title="Hold (1)">'
+        in attrs["content"]
+    )
     assert f'<img src="{expected_url_hold}" alt="Hold (1)"' in attrs["content"]
 
-    # Non-image document download link under Vedhæftede filer
+    # Non-image document download link under Vedhæftede filer (must NOT include view=1)
     assert "### Vedhæftede filer" in attrs["content"]
     assert (
         f'<a href="{expected_url_doc}" target="_blank" download>Lektier.pdf</a>' in attrs["content"]
     )
+    assert f"{expected_url_doc}&amp;view=1" not in attrs["content"]
 
     # Structured dicts in files attribute with is_image tag and extension metadata
     assert len(attrs["files"]) == 3
@@ -2552,3 +2562,161 @@ async def test_student_entity_device_name_preserves_danish_characters(
     assert sched_ent.unique_id == "entry_123_b4179cc4-f43b-437a-9f8b-50b334f38215_schedule"
     assert todo_ent.unique_id == "entry_123_b4179cc4-f43b-437a-9f8b-50b334f38215_homework"
     assert plan_sensor.unique_id == "entry_123_b4179cc4-f43b-437a-9f8b-50b334f38215_weekly_plan"
+
+
+@pytest.mark.asyncio
+async def test_file_download_view_403_retry_and_headers(mock_hass, mock_config_entry, mock_client):
+    """Test 403 SAS retry recovery, Content-Length, MIME fallback, and ?download=1 filename."""
+    coordinator = ZenbiCalendarDataUpdateCoordinator(mock_hass, mock_client, mock_config_entry)
+    coordinator.data = ZenbiCalendarData(
+        weekly_schedules=[
+            ZenbiWeeklySchedule(
+                id="ws-1",
+                start="",
+                end="",
+                description="",
+                raw_description="",
+                title="Plan",
+                files=[
+                    {"id": "fid-img", "name": "Skema Årgang 1", "extension": "png"},
+                    {"id": "fid-mov", "name": "Fritter Video", "extension": "mov"},
+                ],
+            )
+        ]
+    )
+    mock_hass.data[DOMAIN] = {mock_config_entry.entry_id: coordinator}
+    view = ZenbiFileDownloadView()
+
+    token_img = sign_file_token(
+        coordinator.file_proxy_secret, mock_config_entry.entry_id, "fid-img"
+    )
+    mock_client.get_weekly_schedule_file_download_url = AsyncMock(
+        side_effect=[
+            "https://zenbistore.blob.core.windows.net/files/old.png",
+            "https://zenbistore.blob.core.windows.net/files/fresh.png",
+        ]
+    )
+    mock_client.invalidate_file_download_url = MagicMock()
+
+    async def _iter_chunked(chunk_size):
+        yield b"hello_png"
+
+    resp_403 = MagicMock()
+    resp_403.status = 403
+    resp_200 = MagicMock()
+    resp_200.status = 200
+    resp_200.headers = {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": "9",
+    }
+    resp_200.content = MagicMock()
+    resp_200.content.iter_chunked = _iter_chunked
+
+    mock_session = MagicMock()
+    mock_session.get.return_value.__aenter__.side_effect = [resp_403, resp_200]
+    mock_client.session = mock_session
+
+    req = MagicMock()
+    req.app = {"hass": mock_hass}
+    req.query = {"token": token_img}
+
+    with (
+        patch("custom_components.zenbi.http.web.StreamResponse.prepare", AsyncMock()),
+        patch("custom_components.zenbi.http.web.StreamResponse.write", AsyncMock()),
+        patch("custom_components.zenbi.http.web.StreamResponse.write_eof", AsyncMock()),
+    ):
+        response = await view.get(req, mock_config_entry.entry_id, "fid-img")
+        assert response.status == 200
+        mock_client.invalidate_file_download_url.assert_called_once_with("fid-img")
+        mock_client.get_weekly_schedule_file_download_url.assert_any_call(
+            "fid-img", force_refresh=True
+        )
+        # Inferred image/png from extension when Azure returned application/octet-stream
+        assert response.headers["Content-Type"] == "image/png"
+        assert response.headers["Content-Length"] == "9"
+        assert "inline;" in response.headers["Content-Disposition"]
+        assert (
+            "filename*=UTF-8''Skema%20%C3%85rgang%201.png"
+            in response.headers["Content-Disposition"]
+        )
+
+        # Test ?download=1 on .mov forces attachment with extension
+        token_mov = sign_file_token(
+            coordinator.file_proxy_secret, mock_config_entry.entry_id, "fid-mov"
+        )
+        mock_client.get_weekly_schedule_file_download_url = AsyncMock(
+            return_value="https://zenbistore.blob.core.windows.net/files/video.mov"
+        )
+        mock_session.get.return_value.__aenter__.side_effect = [resp_200]
+        req_mov = MagicMock()
+        req_mov.app = {"hass": mock_hass}
+        req_mov.query = {"token": token_mov, "download": "1"}
+
+        resp_mov = await view.get(req_mov, mock_config_entry.entry_id, "fid-mov")
+        assert resp_mov.status == 200
+        assert resp_mov.headers["Content-Disposition"] == 'attachment; filename="Fritter Video.mov"'
+
+
+@pytest.mark.asyncio
+async def test_file_download_view_mobile_image_viewer(mock_hass, mock_config_entry, mock_client):
+    """Test ?view=1 renders mobile-friendly zero-JS HTML viewer with zoom and strict CSP."""
+    coordinator = ZenbiCalendarDataUpdateCoordinator(mock_hass, mock_client, mock_config_entry)
+    coordinator.data = ZenbiCalendarData(
+        weekly_schedules=[
+            ZenbiWeeklySchedule(
+                id="ws-1",
+                start="",
+                end="",
+                description="",
+                raw_description="",
+                title="Plan",
+                files=[
+                    {
+                        "id": "fid-view",
+                        "name": 'Hold <script>"1"</script>',
+                        "extension": "png",
+                    }
+                ],
+            )
+        ]
+    )
+    mock_hass.data[DOMAIN] = {mock_config_entry.entry_id: coordinator}
+    view = ZenbiFileDownloadView()
+    valid_token = sign_file_token(
+        coordinator.file_proxy_secret, mock_config_entry.entry_id, "fid-view"
+    )
+
+    # 1. Default zoom=100
+    req = MagicMock()
+    req.app = {"hass": mock_hass}
+    req.query = {"token": valid_token, "view": "1"}
+    resp = await view.get(req, mock_config_entry.entry_id, "fid-view")
+    assert resp.status == 200
+    assert resp.headers["Content-Type"].startswith("text/html")
+    assert resp.headers["Content-Security-Policy"] == (
+        "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
+    )
+    assert "user-scalable=yes" in resp.text
+    assert "width:100%;max-width:100%" in resp.text
+    assert "&amp;view=1&amp;zoom=175" in resp.text
+    assert "&amp;download=1" in resp.text
+    assert "<script>" not in resp.text
+    assert "&lt;script&gt;" in resp.text
+
+    # 2. Explicit zoom=250
+    req.query = {"token": valid_token, "view": "1", "zoom": "250"}
+    resp_250 = await view.get(req, mock_config_entry.entry_id, "fid-view")
+    assert "width:250%;max-width:none" in resp_250.text
+
+    # 3. Invalid zoom injection falls back safely to 100%
+    req.query = {"token": valid_token, "view": "1", "zoom": "999;evil"}
+    resp_bad_zoom = await view.get(req, mock_config_entry.entry_id, "fid-view")
+    assert "width:100%;max-width:100%" in resp_bad_zoom.text
+    assert "evil" not in resp_bad_zoom.text
+
+    # 4. Invalid token -> 403, unknown file -> 404
+    req.query = {"token": "wrong", "view": "1"}
+    assert (await view.get(req, mock_config_entry.entry_id, "fid-view")).status == 403
+    unk_tok = sign_file_token(coordinator.file_proxy_secret, mock_config_entry.entry_id, "missing")
+    req.query = {"token": unk_tok, "view": "1"}
+    assert (await view.get(req, mock_config_entry.entry_id, "missing")).status == 404

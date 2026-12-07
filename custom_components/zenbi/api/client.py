@@ -9,6 +9,7 @@ import json
 import logging
 import time
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -69,6 +70,21 @@ def _decode_jwt_exp(token: str) -> Optional[float]:
 def get_copenhagen_tz() -> ZoneInfo:
     """Get Europe/Copenhagen timezone."""
     return _COPENHAGEN_TZ
+
+
+def _parse_sas_expiry(uri: str, now: float) -> float:
+    """Extract Azure SAS 'se' expiry epoch minus 60s safety buffer (max 50m, fallback 5m)."""
+    try:
+        se_list = parse_qs(urlparse(uri).query).get("se")
+        if se_list and se_list[0]:
+            se_str = se_list[0].replace("Z", "+00:00")
+            se_dt = datetime.fromisoformat(se_str)
+            if se_dt.tzinfo is None:
+                se_dt = se_dt.replace(tzinfo=timezone.utc)
+            return min(se_dt.timestamp() - 60.0, now + 3000.0)
+    except Exception as err:
+        _LOGGER.debug("Failed to parse SAS expiry from URL: %s", err)
+    return now + 300.0
 
 
 def format_zenbi_datetime(dt: datetime) -> str:
@@ -426,13 +442,22 @@ class ZenbiApiClient:
 
         return [ZenbiWeeklySchedule.from_dict(item) for item in items_raw]
 
-    async def get_weekly_schedule_file_download_url(self, file_id: str) -> str:
+    def invalidate_file_download_url(self, file_id: str) -> None:
+        """Remove a cached SAS download URL for the given file ID."""
+        if file_id:
+            self._sas_url_cache.pop(file_id, None)
+
+    async def get_weekly_schedule_file_download_url(
+        self, file_id: str, force_refresh: bool = False
+    ) -> str:
         """Fetch fresh Azure Blob SAS download URL for an attachment file with in-memory caching."""
         if not file_id:
             raise ZenbiApiError("Missing file ID")
 
         now = time.time()
-        if file_id in self._sas_url_cache:
+        if force_refresh:
+            self._sas_url_cache.pop(file_id, None)
+        elif file_id in self._sas_url_cache:
             cached_url, expiry = self._sas_url_cache[file_id]
             if now < expiry:
                 return cached_url
@@ -447,6 +472,7 @@ class ZenbiApiClient:
             raise ZenbiApiError(f"No download URI returned for file ID {file_id}")
 
         uri = str(data["uri"])
+        cache_expiry = _parse_sas_expiry(uri, now)
         # Prune expired entries and enforce bounded cache size
         expired_keys = [k for k, (_, exp) in self._sas_url_cache.items() if now >= exp]
         for k in expired_keys:
@@ -455,8 +481,8 @@ class ZenbiApiClient:
             oldest_key = min(self._sas_url_cache, key=lambda k: self._sas_url_cache[k][1])
             self._sas_url_cache.pop(oldest_key, None)
 
-        # Cache for 50 minutes (Azure Blob SAS tokens are typically valid for 1-2 hours)
-        self._sas_url_cache[file_id] = (uri, now + 3000)
+        if cache_expiry > now:
+            self._sas_url_cache[file_id] = (uri, cache_expiry)
         return uri
 
     async def close(self) -> None:

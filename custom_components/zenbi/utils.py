@@ -4,9 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp", "bmp"}
+EXTENSION_MIME_MAP = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "gif": "image/gif",
+    "webp": "image/webp",
+    "bmp": "image/bmp",
+    "pdf": "application/pdf",
+}
 UNSAFE_INLINE_MIME_TYPES = {
     "image/svg+xml",
     "text/html",
@@ -35,6 +46,61 @@ def is_safe_inline_content_type(content_type: str) -> bool:
         return False
     base = _normalize_mime_type(content_type)
     return base in SAFE_INLINE_MIME_TYPES and base not in UNSAFE_INLINE_MIME_TYPES
+
+
+def infer_safe_content_type(
+    upstream_content_type: str, file_meta: Optional[Dict[str, Any]] = None
+) -> str:
+    """Infer MIME type from attachment metadata if upstream returns application/octet-stream."""
+    base = _normalize_mime_type(upstream_content_type or "")
+    if base and base != "application/octet-stream":
+        return upstream_content_type
+
+    if isinstance(file_meta, dict):
+        ext = file_meta.get("extension")
+        if isinstance(ext, str):
+            clean_ext = ext.strip().lstrip(".").lower()
+            if clean_ext in EXTENSION_MIME_MAP:
+                return EXTENSION_MIME_MAP[clean_ext]
+
+        candidate = file_meta.get("name") or file_meta.get("title")
+        if isinstance(candidate, str) and "." in candidate:
+            suffix = candidate.lower().split("?")[0].rsplit(".", 1)[-1].strip()
+            if suffix in EXTENSION_MIME_MAP:
+                return EXTENSION_MIME_MAP[suffix]
+
+    return upstream_content_type or "application/octet-stream"
+
+
+def format_download_filename(file_meta: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Return a download filename with extension appended when present in metadata."""
+    if not isinstance(file_meta, dict):
+        return None
+    raw_name = file_meta.get("name") or file_meta.get("title")
+    if not raw_name or not isinstance(raw_name, str) or not raw_name.strip():
+        return None
+    name = raw_name.strip()
+    ext = file_meta.get("extension")
+    if isinstance(ext, str):
+        clean_ext = ext.strip().lstrip(".")
+        if clean_ext and not name.lower().endswith(f".{clean_ext.lower()}"):
+            name = f"{name}.{clean_ext}"
+    return name
+
+
+def build_content_disposition(disposition: str, filename: Optional[str] = None) -> str:
+    """Build a sanitized Content-Disposition header with ASCII fallback and UTF-8 filename*."""
+    if not filename:
+        return disposition
+
+    clean = re.sub(r'[\x00-\x1f\x7f/\\"]+', "_", filename).strip()
+    if not clean:
+        return disposition
+
+    ascii_name = "".join(c if 32 <= ord(c) < 127 else "_" for c in clean)
+    if clean != ascii_name:
+        return f"{disposition}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(clean)}"
+    return f'{disposition}; filename="{ascii_name}"'
 
 
 def is_image_file(file_info: Any = None, filename: Optional[str] = None) -> bool:
