@@ -989,3 +989,59 @@ def test_slugify_name_special_characters():
     assert slugify_name("Albert Hansen") == "albert_hansen"
     assert slugify_name("Søren-Åge  Ærø") == "soren_age_aero"
     assert slugify_name("Émile O'Connor") == "emile_o_connor"
+
+
+@pytest.mark.asyncio
+async def test_sas_url_parses_real_se_expiry_and_force_refresh():
+    """Test SAS URL caching honors Azure 'se' expiry, force_refresh, and invalidation."""
+    from datetime import timedelta
+
+    mock_session = MagicMock(spec=aiohttp.ClientSession)
+    mock_session.closed = False
+    client = ZenbiApiClient("user", "pass", session=mock_session)
+    client._token = "valid"
+    client._token_expiry = time.time() + 3600
+
+    # 1. SAS URL expiring in 30 minutes -> cached until ~29 min (NOT 50 min)
+    se_30m = (
+        (datetime.now(timezone.utc) + timedelta(minutes=30))
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    sas_30m = f"https://zenbistore.blob.core.windows.net/files/a.jpg?se={se_30m}&sig=abc"
+    sas_refreshed = f"https://zenbistore.blob.core.windows.net/files/a.jpg?se={se_30m}&sig=xyz"
+
+    mock_resp = AsyncMock()
+    mock_resp.status = 200
+    mock_resp.json = AsyncMock(side_effect=[{"uri": sas_30m}, {"uri": sas_refreshed}])
+    mock_session.request.return_value.__aenter__.return_value = mock_resp
+
+    before = time.time()
+    url1 = await client.get_weekly_schedule_file_download_url("fid-1")
+    assert url1 == sas_30m
+    _, cached_exp = client._sas_url_cache["fid-1"]
+    # Must be ~1740s (30m - 60s), definitely < 1900s (not 3000s!)
+    assert 1680 <= (cached_exp - before) <= 1800
+
+    # force_refresh bypasses cache and fetches new URL
+    url2 = await client.get_weekly_schedule_file_download_url("fid-1", force_refresh=True)
+    assert url2 == sas_refreshed
+    assert mock_session.request.call_count == 2
+
+    # invalidate removes entry
+    client.invalidate_file_download_url("fid-1")
+    assert "fid-1" not in client._sas_url_cache
+
+    # 2. Already-expired SAS URL (inside 60s buffer) -> NOT cached
+    se_past = (
+        (datetime.now(timezone.utc) + timedelta(seconds=20))
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    sas_expired = f"https://zenbistore.blob.core.windows.net/files/b.jpg?se={se_past}&sig=old"
+    mock_resp.json = AsyncMock(return_value={"uri": sas_expired})
+    url3 = await client.get_weekly_schedule_file_download_url("fid-exp")
+    assert url3 == sas_expired
+    assert "fid-exp" not in client._sas_url_cache

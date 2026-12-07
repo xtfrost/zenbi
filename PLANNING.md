@@ -614,5 +614,41 @@ Address all security, multi-student correctness, backwards-compatibility, and Ho
   - Add unit tests in `tests/test_api_client.py` and integration tests in `tests/test_integration.py` covering every ticket above.
   - Verify `python -m pytest tests/ -v`, `python -m ruff check .`, and `python -m ruff format --check .` pass with zero failures or warnings.
 
+---
+
+### Phase 21: SAS Token Expiry Parsing, Upstream 403 Retry & Mobile Image Viewer (Completed)
+
+**Scope trigger:** Modifies API client (`api/client.py`), HTTP proxy (`http.py`), coordinator (`coordinator.py`), utilities (`utils.py`), sensor (`sensor.py`), manifest (`manifest.json`), and tests.  
+**Status:** Completed — 91/91 tests passing, Ruff lint & format clean.  
+**Branch:** `fix/sas-expiry-and-image-viewer` (version `1.1.2`)
+
+#### 1. Root Causes Addressed
+- Live Azure Blob SAS URLs issued by Zenbi expire after **30 minutes** (via the `se` query parameter), whereas `_sas_url_cache` hardcoded a 50-minute TTL (`now + 3000`), creating a 20-minute window where expired SAS URLs returned upstream HTTP `403`.
+- `ZenbiFileDownloadView` did not invalidate the cached SAS URL or retry once on upstream `403`/`401`, and did not forward `Content-Length` or sanitized `filename="..."` attributes on `Content-Disposition`.
+- Opening raw `/api/zenbi/file/...` image links inside Home Assistant's Android Companion App keeps the user inside a non-zoomable WebView, rendering 4–5 MB photos at 1:1 full pixel resolution without fit-to-screen or zoom controls.
+
+#### 2. Work Breakdown & Tickets
+
+- [x] **Ticket 21-A: Exact SAS Expiry Parsing & Cache Invalidation (`api/client.py`)**
+  - Parse Azure's `se` (Signed Expiry) ISO-8601 query parameter from the SAS download URL and cache until `se - 60s` (clamped to a max of 50 minutes, with a conservative 5-minute fallback if `se` is missing or unparseable).
+  - Add `force_refresh: bool = False` to `get_weekly_schedule_file_download_url()` and an `invalidate_file_download_url(file_id)` helper.
+
+- [x] **Ticket 21-B: Automatic Upstream 403/401 Retry, `Content-Length` & Filename Headers (`http.py`, `coordinator.py`, `utils.py`)**
+  - Expose `coordinator.get_known_file_metadata(file_id)` returning the matching attachment dict (or `None`) for both allowlist verification and safe filename/extension fallback.
+  - In `ZenbiFileDownloadView.get()`: on upstream `401` or `403`, invalidate the cached SAS URL, fetch a fresh SAS URL once (`force_refresh=True`), and retry streaming automatically.
+  - Forward `Content-Length` on `web.StreamResponse` when available and attach a sanitized `filename="..."` on `Content-Disposition` (using `attachment` when `?download=1` is passed or for unsafe/non-inline MIME types, and `inline` for safe raster images & PDF).
+  - Fall back to the attachment's known extension (`png`, `jpg`, `jpeg`, `gif`, `webp`, `bmp`, `pdf`) if upstream responds with `application/octet-stream`.
+
+- [x] **Ticket 21-C: Lightweight Built-in Mobile Image Viewer (`http.py`, `sensor.py`, `manifest.json`)**
+  - When `?view=1` is requested on a valid HMAC-signed, allowlisted image URL, serve a minimal pure-HTML/CSS viewer page (zero JavaScript, strict CSP `default-src 'none'; img-src 'self'; style-src 'unsafe-inline'`, mobile viewport with `user-scalable=yes, maximum-scale=5.0`).
+  - Fit the image cleanly to screen width by default (`100%`) with a compact top toolbar (`Tilpas (100%)`, `175%`, `250%`, `Download` via `?download=1`) so zoom and panning work reliably inside Android Companion App's WebView without cluttering the Downloads folder.
+  - Update `sensor.py` `_partition_attachments()` so `<img src="...">` continues loading the raw image stream while `<a href="...&view=1" target="_blank">` opens the image viewer. PDFs, `.mov` videos, and other documents do not use `&view=1` and stream/download directly with proper `filename="..."`.
+  - Bump `manifest.json` version to `1.1.2`.
+
+#### 3. Edge Cases & Test Strategy
+- **Edge cases covered:** SAS `se` already expired or inside 60s buffer, missing/malformed `se`, upstream `403` recovering on single automatic retry, upstream `403` failing twice (returns `403` without infinite loop), `?view=1` with missing/invalid HMAC token (`403`) or unknown `file_id` (`404`), `?view=1&zoom=invalid` falling back safely to `100%`, `?download=1` forcing `Content-Disposition: attachment; filename="..."`, XSS-safe escaping of filenames in viewer `<title>`/`alt` and sanitized `Content-Disposition` headers, PDF and `.mov` links bypassing `&view=1`.
+- **Verification:** Add unit tests in `tests/test_api_client.py` and integration tests in `tests/test_integration.py`, and verify `python -m pytest tests/ -v`, `python -m ruff check .`, and `python -m ruff format --check .` pass cleanly.
+
+
 
 
