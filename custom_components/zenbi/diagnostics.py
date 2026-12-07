@@ -8,6 +8,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from .const import (
+    CONF_FILE_PROXY_SECRET,
     CONF_PASSWORD,
     CONF_UNIQUE_DEVICE_ID,
     CONF_USERNAME,
@@ -19,6 +20,7 @@ TO_REDACT = {
     CONF_USERNAME,
     CONF_PASSWORD,
     CONF_UNIQUE_DEVICE_ID,
+    CONF_FILE_PROXY_SECRET,
     "token",
     "refreshToken",
 }
@@ -47,7 +49,7 @@ async def async_get_config_entry_diagnostics(
 
     diag_data: Dict[str, Any] = {
         "entry": {
-            "title": entry.title,
+            "title": "**REDACTED**",
             "domain": entry.domain,
             "version": entry.version,
             "data": _redact_data(dict(entry.data)),

@@ -25,7 +25,8 @@
     },
     "abort": {
       "already_configured": "This Zenbi account is already configured.",
-      "reauth_successful": "Re-authentication was successful."
+      "reauth_successful": "Re-authentication was successful.",
+      "reauth_failed": "Re-authentication failed because the configuration entry could not be found."
     }
   },
   "options": {

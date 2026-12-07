@@ -1,22 +1,28 @@
 """Dataclasses for Zenbi API responses."""
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 import html
 import json
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 import uuid
+from zoneinfo import ZoneInfo
+
+_COPENHAGEN_TZ = ZoneInfo("Europe/Copenhagen")
 
 
 def _parse_iso(s: Optional[str]) -> Optional[datetime]:
-    """Parse an ISO 8601 datetime string, returning None on failure."""
+    """Parse an ISO 8601 datetime string and attach Copenhagen timezone if naive."""
     if not s:
         return None
     try:
-        return datetime.fromisoformat(str(s))
+        dt = datetime.fromisoformat(str(s))
     except (ValueError, TypeError):
         return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=_COPENHAGEN_TZ)
+    return dt
 
 
 def parse_quill_delta(raw_text: str) -> str:
@@ -310,8 +316,21 @@ class ZenbiCalendarItem:
         return instance
 
     @property
+    def participant_ids(self) -> List[str]:
+        """Return participant IDs (group or user IDs) for this calendar item."""
+        ids: List[str] = []
+        for pm in self.participant_models:
+            if isinstance(pm, dict):
+                pid = pm.get("participantId") or pm.get("id")
+                if pid:
+                    pid_str = str(pid).strip()
+                    if pid_str:
+                        ids.append(pid_str)
+        return ids
+
+    @property
     def student_names(self) -> List[str]:
-        """Return participant student names for this calendar item."""
+        """Return participant student names for this calendar item (legacy payloads)."""
         names: List[str] = []
         for pm in self.participant_models:
             if isinstance(pm, dict):
@@ -319,6 +338,22 @@ class ZenbiCalendarItem:
                 if name and isinstance(name, str) and name.strip():
                     names.append(name.strip())
         return names
+
+
+@dataclass(frozen=True)
+class ZenbiStudent:
+    """Student resolved from Zenbi globaldata or legacy participant names."""
+
+    id: str
+    name: str
+    group_ids: frozenset[str] = field(default_factory=frozenset)
+
+    def matches_participant_ids(self, participant_ids: Iterable[str]) -> bool:
+        """Return True if any participant ID matches the student or their groups."""
+        if not participant_ids:
+            return False
+        tokens = self.group_ids | {self.id}
+        return any(str(pid) in tokens for pid in participant_ids if pid)
 
 
 def extract_student_names(items: List[ZenbiCalendarItem]) -> List[str]:
@@ -388,10 +423,99 @@ class ZenbiPlanningLabel:
 
 @dataclass
 class ZenbiGlobalData:
-    """Session context and timeframe info."""
+    """Session context, timeframe, and resolved students info."""
 
     timeframe_id: Optional[str]
+    students: List[ZenbiStudent] = field(default_factory=list)
     raw_data: Dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def _extract_students(
+        cls,
+        data: Dict[str, Any],
+        timeframe_id: Optional[str],
+    ) -> List[ZenbiStudent]:
+        """Extract children and their group memberships from globaldata."""
+        me_info = data.get("meInfo")
+        if not isinstance(me_info, dict):
+            return []
+
+        user_relations = me_info.get("userRelations")
+        if not isinstance(user_relations, list) or not user_relations:
+            return []
+
+        child_ids: List[str] = []
+        seen_children: set[str] = set()
+        for rel in user_relations:
+            if not isinstance(rel, dict):
+                continue
+            cid = rel.get("childUserId")
+            if cid:
+                cid_str = str(cid).strip()
+                if cid_str and cid_str not in seen_children:
+                    seen_children.add(cid_str)
+                    child_ids.append(cid_str)
+
+        if not child_ids:
+            return []
+
+        def _pick_timeframe_entry(entries: Any) -> Dict[str, Any]:
+            if not isinstance(entries, list) or not entries:
+                return {}
+            if timeframe_id:
+                for entry in entries:
+                    if isinstance(entry, dict) and entry.get("timeframeId") == timeframe_id:
+                        return entry
+            return entries[0] if isinstance(entries[0], dict) else {}
+
+        active_gm_tf = _pick_timeframe_entry(data.get("groupModelTimeFrames"))
+        active_um_tf = _pick_timeframe_entry(data.get("userModelTimeFrames"))
+
+        all_group_users: List[Dict[str, Any]] = []
+        for source in (me_info.get("groupUsers"), active_gm_tf.get("users")):
+            if isinstance(source, list):
+                all_group_users.extend(g for g in source if isinstance(g, dict))
+
+        user_by_id: Dict[str, Dict[str, Any]] = {}
+        um_list = active_um_tf.get("userModels")
+        if isinstance(um_list, list):
+            for um in um_list:
+                if isinstance(um, dict) and um.get("id"):
+                    user_by_id[str(um["id"])] = um
+
+        students: List[ZenbiStudent] = []
+        for idx, child_id in enumerate(child_ids, start=1):
+            direct_groups = frozenset(
+                str(g["groupId"])
+                for g in all_group_users
+                if g.get("groupId") and child_id in (g.get("userIds") or [])
+            )
+
+            user_obj = user_by_id.get(child_id, {})
+            resolved_name = ""
+            for key in ("fullName", "name", "title"):
+                val = user_obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    resolved_name = val.strip()
+                    break
+            if not resolved_name:
+                first = str(user_obj.get("firstName") or "").strip()
+                last = str(user_obj.get("lastName") or "").strip()
+                combined = f"{first} {last}".strip()
+                if combined:
+                    resolved_name = combined
+            if not resolved_name:
+                resolved_name = f"Student {idx}"
+
+            students.append(
+                ZenbiStudent(
+                    id=child_id,
+                    name=resolved_name,
+                    group_ids=direct_groups,
+                )
+            )
+
+        return students
 
     @classmethod
     def from_dict(
@@ -413,8 +537,6 @@ class ZenbiGlobalData:
             and isinstance(data.get("timeframes"), list)
             and len(data["timeframes"]) > 0
         ):
-            from datetime import timezone
-
             ref_dt = target_date or datetime.now(timezone.utc)
             if ref_dt.tzinfo is None:
                 ref_dt = ref_dt.replace(tzinfo=timezone.utc)
@@ -456,7 +578,10 @@ class ZenbiGlobalData:
             else:
                 timeframe_id = data["timeframes"][0].get("id")
 
+        students = cls._extract_students(data, timeframe_id)
+
         return cls(
             timeframe_id=timeframe_id,
+            students=students,
             raw_data=data,
         )

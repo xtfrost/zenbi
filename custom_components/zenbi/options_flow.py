@@ -23,25 +23,27 @@ from .const import (
 class ZenbiOptionsFlowHandler(config_entries.OptionsFlow):
     """Handle Zenbi options."""
 
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
+    def __init__(self, config_entry: Optional[config_entries.ConfigEntry] = None) -> None:
         """Initialize options flow."""
-        self._config_entry = config_entry
+        self._legacy_config_entry = config_entry
 
-    @property
-    def config_entry(self) -> config_entries.ConfigEntry:
-        """Return the config entry."""
-        return self._config_entry
+    def _get_entry(self) -> config_entries.ConfigEntry:
+        """Return the active config entry across HA versions."""
+        entry = getattr(self, "config_entry", None)
+        if entry is not None:
+            return entry
+        assert self._legacy_config_entry is not None
+        return self._legacy_config_entry
 
     async def async_step_init(self, user_input: Optional[Dict[str, Any]] = None) -> FlowResult:
         """Manage the options."""
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
 
-        current_calendar_hours = self.config_entry.options.get(
+        entry = self._get_entry()
+        current_calendar_hours = entry.options.get(
             CONF_CALENDAR_SYNC_INTERVAL_HOURS,
-            self.config_entry.data.get(
-                CONF_CALENDAR_SYNC_INTERVAL_HOURS, DEFAULT_CALENDAR_SYNC_INTERVAL_HOURS
-            ),
+            entry.data.get(CONF_CALENDAR_SYNC_INTERVAL_HOURS, DEFAULT_CALENDAR_SYNC_INTERVAL_HOURS),
         )
         schema = vol.Schema(
             {

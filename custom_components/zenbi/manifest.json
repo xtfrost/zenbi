@@ -3,6 +3,7 @@
   "name": "Zenbi",
   "codeowners": ["@xtfrost"],
   "config_flow": true,
+  "dependencies": ["http"],
   "documentation": "https://github.com/xtfrost/zenbi",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/xtfrost/zenbi/issues",
